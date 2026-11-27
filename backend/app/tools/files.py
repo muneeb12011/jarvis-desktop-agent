@@ -11,6 +11,7 @@ import os
 import time
 from pathlib import Path
 
+from .. import docs
 from ..platform_utils import resolve_path, startfile
 from . import ToolResult, tool
 
@@ -69,25 +70,50 @@ def list_dir(path: str, limit: int = 50) -> str:
 
 @tool(
     "read_file",
-    "Read a text file (code, notes, csv, logs...). Large files are truncated.",
-    {"path": {"type": "string"}, "max_chars": {"type": "integer"}},
+    "Read a file's text: code, notes, csv, logs, and documents too (PDF, Word .docx, Excel .xlsx, "
+    "PowerPoint .pptx, OpenDocument, RTF). Large files are truncated; use start to read further.",
+    {
+        "path": {"type": "string"},
+        "max_chars": {"type": "integer"},
+        "start": {"type": "integer", "description": "Character offset to start from, to read past the first part"},
+    },
     ["path"],
     category="files",
 )
-def read_file(path: str, max_chars: int = 8000) -> str:
+def read_file(path: str, max_chars: int = 8000, start: int = 0) -> str:
     p = resolve_path(path)
     if not p.is_file():
         return f"No such file: {p}"
-    if p.suffix.lower() in (".pdf", ".docx", ".xlsx", ".png", ".jpg", ".exe", ".zip"):
+    ext = p.suffix.lower()
+    if ext in docs.OFFICE_EXT or ext in (".pdf", ".rtf", ".doc", ".xls", ".ppt"):
+        try:
+            text = docs.extract(p)
+        except docs.DocError as e:
+            return str(e)
+    elif ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".exe", ".dll", ".zip", ".7z", ".rar", ".mp3", ".mp4"):
         return f"{p.name} is a binary file; open it with open_path instead."
-    text = p.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    start = max(0, min(int(start or 0), len(text)))
     cap = max(500, min(max_chars, 20000))
-    more = f"\n... ({len(text) - cap} more characters)" if len(text) > cap else ""
-    return text[:cap] + more
+    part = text[start:start + cap]
+    left = len(text) - start - len(part)
+    more = f"\n... ({left} more characters; read again with start={start + len(part)})" if left > 0 else ""
+    return part + more
+
+
+def new_file_path(path: str) -> Path:
+    """A bare file name ("notes.md") goes in the files folder from Settings > Save locations; anything else as given."""
+    raw = str(path or "").strip().strip('"')
+    if raw and "/" not in raw and "\\" not in raw and ":" not in raw and not raw.startswith(("~", "%")):
+        from .. import sandbox, save_places
+
+        return sandbox.redirect(save_places.get("files") / raw)
+    return resolve_path(raw)
 
 
 def _confirm_write(args: dict) -> str | None:
-    p = resolve_path(str(args.get("path", "")))
+    p = new_file_path(str(args.get("path", "")))
     if p.exists() and not args.get("append"):
         return f"Overwrite the existing file {p}?"
     return None
@@ -95,7 +121,8 @@ def _confirm_write(args: dict) -> str | None:
 
 @tool(
     "write_file",
-    "Create or overwrite a text file (set append=true to add to the end).",
+    "Create or overwrite a text file (set append=true to add to the end). A bare file name, or 'jarvis/<name>', "
+    "goes in the user's chosen folder for files Zuvo makes.",
     {"path": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"}},
     ["path", "content"],
     category="files",
@@ -103,7 +130,7 @@ def _confirm_write(args: dict) -> str | None:
     mutates=True,
 )
 def write_file(path: str, content: str, append: bool = False) -> str:
-    p = resolve_path(path)
+    p = new_file_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a" if append else "w", encoding="utf-8") as f:
         f.write(content)

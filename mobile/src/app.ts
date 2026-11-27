@@ -1,0 +1,1684 @@
+/**
+ * Zuvo phone app.
+ *
+ * A remote for the Zuvo running on your PC, served by the PC itself (backend/app/mobile.py, port 8787), so
+ * every API call is same-origin. Built with `npm run build:mobile` in frontend/ (TypeScript 5.9, no bundler);
+ * the output is backend/app/mobile_web/app.js.
+ *
+ * Pairing gives this phone its own token, kept in localStorage for the page and in IndexedDB for the service
+ * worker (so a notification's Approve button works with the app closed).
+ */
+
+// ------------------------------------------------------------------ types
+
+interface Confirm { id: string; name: string; reason: string; args?: Record<string, string>; timeout?: number; at?: number; seen?: number }
+interface FeedItem { type: string; text: string; source?: string; status?: string; level?: string; kind?: string; device?: string; at?: number; images?: string[]; shot?: string; files?: string[] }
+interface AgentPart { id: string; title: string; status: string; step: string; steps: number; errors: number; waiting: string; screen_wait: string; result: string; provider?: string; activity?: { kind: string; text: string }[] }
+interface Team { id: string; title: string; goal: string; status: string; source: string; started: number; ended: number | null; result: string; agents: AgentPart[]; providers?: string[]; checked_by?: string; issues?: string[] }
+interface Urgent { id: string; text: string; at?: number }
+interface Controls { buttons: { id: string; label: string }[]; keys: string[]; remote_input: boolean; locked: boolean }
+interface Job { id: string; title: string; status: string; step: string; steps: number; result: string; started: number; ended: number | null; paused: boolean; waiting: string; errors: number; source: string }
+interface Memory { id: number; kind: string; text: string; pinned: boolean; when: string; source: string }
+interface Conn { id: string; name: string; blurb: string; category: string; connected: boolean; account: string; error: string; tools: string[] }
+interface Reminder { id: number; text: string; due_at?: number; kind?: string; label?: string; when?: string }
+
+// ------------------------------------------------------------------ small helpers
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+function button(label: string, cls: string, onClick: () => void): HTMLButtonElement {
+  const b = h("button", cls, label);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  return b;
+}
+const store = {
+  get(k: string): string { try { return localStorage.getItem("jarvis." + k) || ""; } catch { return ""; } },
+  set(k: string, v: string) { try { if (v) localStorage.setItem("jarvis." + k, v); else localStorage.removeItem("jarvis." + k); } catch { /* private mode */ } },
+};
+function idb(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest | void): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (!("indexedDB" in window)) return resolve(undefined);
+    const open = indexedDB.open("jarvis", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("kv");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("kv", mode);
+      const req = fn(tx.objectStore("kv"));
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+const kvSet = (k: string, v: string) => idb("readwrite", (s) => (v ? s.put(v, k) : s.delete(k))).catch(() => undefined);
+
+let toastTimer = 0;
+function toast(text: string, bad = false) {
+  const t = $("toast");
+  t.textContent = text;
+  t.className = "toast" + (bad ? " bad" : "");
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (t.hidden = true), 3200);
+}
+function ago(ts?: number | null): string {
+  if (!ts) return "";
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(ts * 1000).toLocaleDateString();
+}
+function vibrate(p: number | number[]) { try { navigator.vibrate?.(p); } catch { /* not supported */ } }
+
+// ------------------------------------------------------------------ state
+
+interface Proof {
+  id: string; kind: "files" | "web"; goal: string; created: number; status: string; verdict: "pass" | "fail" | "unsure";
+  reasons: string[]; risks: string[]; checks: { name: string; ok: boolean | null; detail: string }[]; judge: string;
+  counts: Record<string, number>; total: number;
+  changes: { op: string; path: string; from?: string; diff?: string; before_img?: string; after_img?: string }[];
+  web?: { url: string; blocked: { method: string; url: string; body: string }[]; screenshot?: string; before?: string };
+}
+
+const S = {
+  token: store.get("token"),
+  name: "Zuvo",
+  device: { id: "", name: "" },
+  busy: false,
+  agentState: "idle",
+  brain: "",
+  online: false,
+  feed: [] as FeedItem[],
+  confirms: new Map<string, Confirm>(),
+  proofs: new Map<string, Proof>(),
+  proofOpen: new Set<string>(),
+  jobs: new Map<string, Job>(),
+  teams: new Map<string, Team>(),
+  memories: [] as Memory[],
+  memCounts: {} as Record<string, number>,
+  memKind: "",
+  conns: [] as Conn[],
+  reminders: [] as Reminder[],
+  tab: "chat",
+  mode: (store.get("mode") || "do") as "do" | "talk",
+  speak: store.get("speak") === "1",
+  autoSend: store.get("autosend") !== "0",
+  pending: [] as string[], // base64 pictures waiting to be sent
+  pendingFiles: [] as { id: string; name: string; kind: string }[], // files uploaded to the PC, waiting to be sent
+  uploading: 0,
+  askedAt: 0, // when this phone last asked something (to read the reply out loud)
+  screenAllowed: true,
+  pushAvailable: false,
+  pushOn: false,
+  allowAutonomy: false,
+  tts: true,
+  urgent: new Map<string, Urgent>(),
+  controls: null as Controls | null,
+  controlTap: false,
+};
+
+// ------------------------------------------------------------------ API
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (S.token) headers.set("Authorization", "Bearer " + S.token);
+  if (init.body && typeof init.body === "string" && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const res = await fetch(path, { ...init, headers, cache: "no-store" });
+  if (res.status === 401 && S.token) {
+    forgetPairing("This phone was removed on the PC. Pair it again.");
+  }
+  return res;
+}
+async function apiJson<T = Record<string, unknown>>(path: string, body?: unknown): Promise<T> {
+  const res = await api(path, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { detail?: string }).detail || `Error ${res.status}`);
+  return data as T;
+}
+
+// ------------------------------------------------------------------ pairing
+
+function defaultDeviceName(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  const m = ua.match(/Android [\d.]+; ([^;)]+?)(?: Build|\))/);
+  if (m && m[1] && !/^K$/.test(m[1].trim())) return m[1].trim().slice(0, 40);
+  if (/Android/.test(ua)) return "Android phone";
+  return "Phone";
+}
+
+function showPair(message = "") {
+  $("mainView").hidden = true;
+  $("pairView").hidden = false;
+  const err = $("pairErr");
+  err.hidden = !message;
+  err.textContent = message;
+  const name = $<HTMLInputElement>("pairName");
+  if (!name.value) name.value = defaultDeviceName();
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const code = hash.get("pair");
+  if (code) {
+    $<HTMLInputElement>("pairCode").value = code;
+    $("pairLead").textContent = "Almost there: name this phone and press Pair.";
+  }
+}
+
+async function pair(ev?: Event) {
+  ev?.preventDefault();
+  const code = $<HTMLInputElement>("pairCode").value.trim();
+  const name = $<HTMLInputElement>("pairName").value.trim() || defaultDeviceName();
+  if (!code) return showPair("Enter the code shown on your PC.");
+  const btn = $<HTMLButtonElement>("pairBtn");
+  btn.disabled = true;
+  btn.textContent = "Pairing…";
+  try {
+    const res = await fetch("/api/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, name }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Pairing failed.");
+    S.token = data.token;
+    store.set("token", S.token);
+    await kvSet("token", S.token);
+    history.replaceState(null, "", location.pathname);
+    $("pairView").hidden = true;
+    startApp();
+    toast("Paired. Zuvo is in your pocket now.");
+  } catch (e) {
+    showPair((e as Error).message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Pair";
+  }
+}
+
+function forgetPairing(message: string) {
+  S.token = "";
+  store.set("token", "");
+  kvSet("token", "");
+  try { ws?.close(); } catch { /* already closed */ }
+  ws = null;
+  showPair(message);
+}
+
+// ------------------------------------------------------------------ live link
+
+let ws: WebSocket | null = null;
+let retry = 0;
+let retryTimer = 0;
+let pingTimer = 0;
+let lastMessage = 0;
+
+function connect() {
+  if (!S.token) return;
+  clearTimeout(retryTimer);
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+  const sock = new WebSocket(url);
+  ws = sock;
+  setLink("connecting");
+  sock.onopen = () => {
+    sock.send(JSON.stringify({ type: "auth", token: S.token, visible: document.visibilityState === "visible" }));
+  };
+  sock.onmessage = (ev) => {
+    lastMessage = Date.now();
+    let m: Record<string, any>;
+    try { m = JSON.parse(ev.data); } catch { return; }
+    onMessage(m);
+  };
+  sock.onclose = (ev) => {
+    if (ws !== sock) return;
+    ws = null;
+    S.online = false;
+    setLink("offline");
+    if (ev.code === 4401) return; // unpaired: handled by auth_failed
+    if (!S.token) return;
+    retry = Math.min(retry + 1, 6);
+    retryTimer = window.setTimeout(connect, [500, 1000, 2000, 4000, 8000, 15000][retry - 1] || 15000);
+  };
+  sock.onerror = () => { /* onclose follows */ };
+  clearInterval(pingTimer);
+  pingTimer = window.setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      send({ type: "ping" });
+      if (Date.now() - lastMessage > 70000) ws.close(); // a dead link the OS didn't tell us about
+    }
+  }, 25000);
+}
+
+function send(msg: Record<string, unknown>): boolean {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    toast("Not connected to your PC yet.", true);
+    return false;
+  }
+  ws.send(JSON.stringify(msg));
+  return true;
+}
+
+function setLink(state: "connecting" | "online" | "offline") {
+  const pill = $("linkPill");
+  pill.className = "pill" + (state === "online" ? " ok" : state === "offline" ? " bad" : "");
+  pill.textContent = state === "online" ? (location.protocol === "https:" ? "Secure" : "Wi-Fi") : state === "offline" ? "Offline" : "…";
+  $("orb").classList.toggle("off", state !== "online");
+  renderStatus();
+}
+
+function renderStatus() {
+  const line = $("statusLine");
+  if (!S.online) line.textContent = ws ? "Connecting to your PC…" : "Can't reach your PC. Retrying…";
+  else if (S.agentState === "thinking") line.textContent = "Thinking…";
+  else if (S.agentState === "executing") line.textContent = "Working on your PC…";
+  else line.textContent = "Online" + (S.brain ? ` · ${S.brain}` : "");
+  const busy = S.busy || S.agentState !== "idle";
+  $("orb").classList.toggle("busy", busy && S.online);
+  $("stopBtn").hidden = !busy;
+  $("micBtn").classList.toggle("busy", busy && !recording);
+}
+
+// ------------------------------------------------------------------ incoming
+
+function onMessage(m: Record<string, any>) {
+  switch (m.type) {
+    case "auth_failed":
+      forgetPairing("This phone isn't paired with your PC any more. Pair it again.");
+      return;
+    case "hello":
+      retry = 0;
+      S.online = true;
+      S.name = m.name || "Zuvo";
+      S.device = m.device || S.device;
+      S.busy = !!m.busy;
+      S.brain = m.brain || "";
+      S.screenAllowed = m.screen !== false;
+      S.pushAvailable = !!m.push?.available;
+      S.pushOn = !!m.push?.subscribed;
+      S.allowAutonomy = !!m.allow_autonomy;
+      S.tts = m.tts !== false;
+      $("asstName").textContent = S.name;
+      document.title = S.name;
+      S.jobs.clear();
+      (m.jobs || []).forEach((j: Job) => S.jobs.set(j.id, j));
+      S.teams.clear();
+      (m.teams || []).forEach((t: Team) => S.teams.set(t.id, t));
+      S.proofs.clear();
+      (m.proofs || []).forEach((p: Proof) => S.proofs.set(p.id, p));
+      S.confirms.clear();
+      (m.confirms || []).forEach((c: Confirm) => S.confirms.set(c.id, { ...c, seen: Date.now() - Math.max(0, Date.now() / 1000 - (c.at || Date.now() / 1000)) * 1000 }));
+      S.feed = (m.feed || []).map((f: FeedItem) => f);
+      S.conns = m.connections || [];
+      S.reminders = m.reminders || [];
+      S.urgent.clear();
+      (m.urgent || []).forEach((u: Urgent) => S.urgent.set(u.id, u));
+      S.controls = m.controls || null;
+      renderUrgent();
+      renderControls();
+      setLink("online");
+      renderFeed();
+      renderApprovals();
+      renderTasks();
+      renderConns();
+      renderPhone();
+      if (S.tab === "more") send({ type: "action", name: "memory_list", args: { query: $<HTMLInputElement>("memSearch").value, kind: S.memKind } });
+      send({ type: "prefs", screenshots: $<HTMLInputElement>("agentShots").checked });
+      if (!S.pushOn && S.pushAvailable && pushSupported() && Notification.permission === "granted") subscribePush(true);
+      return;
+    case "state":
+      S.agentState = m.state || "idle";
+      S.busy = S.agentState !== "idle";
+      if (!S.busy) setLive("");
+      renderStatus();
+      return;
+    case "pong":
+      S.busy = !!m.busy;
+      renderStatus();
+      return;
+    case "narration":
+      if (m.text) setLive(m.text);
+      return;
+    case "tool_call":
+      if (m.label || m.name) setLive(m.label || String(m.name).replace(/_/g, " "));
+      return;
+    case "tool_result":
+      if (m.ok === false && m.summary) setLive("Retrying: " + String(m.summary).slice(0, 80));
+      return;
+    case "screenshot":
+      if (m.b64) {
+        if (S.tab === "screen") showScreenB64(m.b64);
+        else addFeed({ type: "shot", text: "", shot: m.b64 });
+      }
+      return;
+    case "reply":
+      setLive("");
+      addFeed({ type: "reply", text: m.text || "", status: m.status });
+      if (S.speak && S.tts && Date.now() - S.askedAt < 10 * 60 * 1000) speak(m.text || "");
+      return;
+    case "external":
+      addFeed({ type: "external", text: m.text, source: m.source });
+      return;
+    case "notice":
+      if (m.level === "warn" || m.level === "error") addFeed({ type: "notice", text: m.text, level: m.level });
+      else if (m.text) toast(m.text);
+      return;
+    case "rejected":
+      toast(m.reason || "Not allowed.", true);
+      return;
+    case "reminder":
+      addFeed({ type: "reminder", text: m.text, kind: m.kind });
+      vibrate([60, 40, 60]);
+      localNotify(m.kind === "job" ? `${S.name} finished` : "Reminder", m.text, "r-" + Date.now());
+      return;
+    case "reminders":
+      S.reminders = m.items || [];
+      renderTasks();
+      return;
+    case "confirm_request":
+      S.confirms.set(m.id, { ...m, seen: Date.now() } as Confirm);
+      vibrate([120, 60, 120]);
+      renderApprovals();
+      localNotify(`${S.name} needs your OK`, m.reason || m.name, "confirm-" + m.id);
+      return;
+    case "confirm_closed":
+      S.confirms.delete(m.id);
+      renderApprovals();
+      return;
+    case "proofs":
+      (m.items || []).forEach((p: Proof) => S.proofs.set(p.id, { ...(S.proofs.get(p.id) || {}), ...p }));
+      renderApprovals();
+      return;
+    case "proof":
+      if (m.proof?.id) {
+        const was = S.proofs.get(m.proof.id);
+        S.proofs.set(m.proof.id, { ...(was || {}), ...m.proof });
+        if (!was && m.proof.status === "pending") {
+          vibrate([120, 60, 120]);
+          localNotify("Proof ready: approve?", m.proof.goal || "Rehearsed work is waiting", "proof-" + m.proof.id);
+        }
+        renderApprovals();
+      }
+      return;
+    case "urgent":
+      S.urgent.set(m.id, { id: m.id, text: m.text, at: Date.now() / 1000 });
+      renderUrgent();
+      vibrate([400, 150, 400, 150, 400]);
+      localNotify(`${S.name} needs you`, m.text, "urgent-" + m.id);
+      return;
+    case "urgent_closed":
+      S.urgent.delete(m.id);
+      renderUrgent();
+      return;
+    case "phone_alert":
+      addFeed({ type: "notice", text: m.text, level: "warn" });
+      vibrate([120, 60, 120]);
+      localNotify(S.name, m.text, "alert-" + m.id);
+      return;
+    case "security":
+      if (S.controls && m.policy) { S.controls.locked = !!m.policy.locked; renderControls(); }
+      return;
+    case "job":
+      if (m.job?.id) S.jobs.set(m.job.id, m.job);
+      renderTasks();
+      return;
+    case "team":
+      if (m.team?.id) S.teams.set(m.team.id, m.team);
+      renderTasks();
+      return;
+    case "memories":
+      S.memories = m.items || [];
+      if (m.counts) S.memCounts = m.counts;
+      renderMemories();
+      return;
+    case "connections":
+      S.conns = m.items || [];
+      renderConns();
+      return;
+    case "connection_result":
+      if (!m.pending) toast(m.message || (m.ok ? "Works." : "Didn't work."), !m.ok);
+      return;
+    case "undone":
+      return;
+    case "talk_state":
+      if (m.state === "thinking") setLive("Thinking…");
+      return;
+    case "talk_chunk":
+      talkChunk(m.seq, m.text, m.audio, !!m.stream);
+      return;
+    case "talk_audio":
+      talkAudio(m.seq, m.audio, !!m.final);
+      return;
+    case "talk_done":
+      setLive("");
+      if (m.text) addFeed({ type: "reply", text: m.text, status: "ok" });
+      if (m.task) setLive("Working on it…");
+      return;
+    case "talk_error":
+      setLive("");
+      addFeed({ type: "notice", text: m.text, level: "warn" });
+      return;
+  }
+}
+
+function setLive(text: string) {
+  $("live").hidden = !text;
+  $("liveText").textContent = text;
+}
+
+// ------------------------------------------------------------------ chat
+
+function addFeed(item: FeedItem) {
+  item.at = item.at || Date.now() / 1000;
+  S.feed.push(item);
+  if (S.feed.length > 120) S.feed.splice(0, S.feed.length - 120);
+  renderFeed();
+}
+
+function renderFeed() {
+  const list = $("feed");
+  const nodes: HTMLElement[] = [];
+  if (!S.feed.length) {
+    const w = h("li", "welcome");
+    w.textContent = `Ask ${S.name} to do anything on your PC: "open Spotify and play my focus playlist", "what's unread in my inbox", "summarize the PDF on my desktop". Tap the mic to talk.`;
+    nodes.push(w);
+  }
+  for (const f of S.feed.slice(-80)) {
+    let li: HTMLLIElement;
+    if (f.type === "you" && f.device === S.device.id) {
+      li = h("li", "you");
+      li.textContent = f.text;
+      if (f.images?.length) {
+        const t = h("div", "thumbs");
+        f.images.forEach((b) => { const img = h("img"); img.src = "data:image/jpeg;base64," + b; t.appendChild(img); });
+        li.appendChild(t);
+      }
+      if (f.files?.length) li.appendChild(h("div", "fileNames", f.files.map((n) => "📎 " + n).join("  ")));
+    } else if (f.type === "you" || f.type === "external") {
+      li = h("li", "other");
+      li.appendChild(h("span", "meta", f.source || "PC"));
+      li.appendChild(document.createTextNode(f.text));
+    } else if (f.type === "reply") {
+      li = h("li", "jarvis" + (f.status && f.status !== "ok" && f.status !== "completed" ? " failed" : ""));
+      li.textContent = f.text;
+    } else if (f.type === "reminder") {
+      li = h("li", "jarvis remind");
+      li.appendChild(h("span", "meta", f.kind === "job" ? "Finished" : f.kind === "timer" ? "Timer" : "Reminder"));
+      li.appendChild(document.createTextNode(f.text));
+    } else if (f.type === "shot" && f.shot) {
+      li = h("li", "jarvis shot");
+      const img = h("img");
+      img.src = "data:image/jpeg;base64," + f.shot;
+      img.alt = "What Zuvo saw";
+      li.appendChild(img);
+    } else {
+      li = h("li", "sys" + (f.level === "warn" || f.level === "error" ? " warn" : ""));
+      li.textContent = f.text;
+    }
+    nodes.push(li);
+  }
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+  list.replaceChildren(...nodes);
+  if (atBottom || true) list.scrollTop = list.scrollHeight;
+}
+
+function submitText(text: string) {
+  text = text.trim();
+  if (S.uploading) { toast("Still sending your file to the PC…"); return; }
+  const files = S.pendingFiles.map((f) => f.id);
+  if (!text && !S.pending.length && !files.length) return;
+  if (!text) text = files.length ? "Have a look at what I sent and tell me what it is." : "What's in this picture?";
+  unlockAudio();
+  if (S.mode === "talk" && !S.pending.length && !files.length) {
+    if (!send({ type: "talk", text })) return;
+  } else {
+    if (!send({ type: "chat", text, images: S.pending, files })) return;
+  }
+  S.askedAt = Date.now();
+  addFeed({ type: "you", text, device: S.device.id, images: S.pending.slice(), files: S.pendingFiles.map((f) => f.name) });
+  S.pending = [];
+  S.pendingFiles = [];
+  renderAttachments();
+  setLive("Sending…");
+}
+
+function renderQuick() {
+  const ideas = [
+    "What's on my screen?",
+    "What's unread in my inbox?",
+    "What's on my calendar today?",
+    "Lock my PC",
+    "Mute my PC",
+    "Take a screenshot and describe it",
+    "What did I work on today?",
+    "Check the file I send for mistakes",
+    "Enter the attached file into my sheet",
+    "Git status of my project",
+    "What did I change in my code today?",
+    "Run my project's tests",
+  ];
+  const box = $("quick");
+  box.replaceChildren(...ideas.map((t) => button(t, "chip", () => submitText(t))));
+}
+
+// ------------------------------------------------------------------ pictures
+
+const UPLOAD_MAX = 19 * 1024 * 1024; // the phone port takes bodies up to 20 MB
+
+/** Pictures are shrunk and sent with the message; any other file (or a .zip of a folder) is uploaded to the PC. */
+async function addPictures(files: FileList | null) {
+  if (!files) return;
+  const all = Array.from(files);
+  const others = all.filter((f) => !f.type.startsWith("image/"));
+  for (const file of others.slice(0, 20 - S.pendingFiles.length)) {
+    if (file.size > UPLOAD_MAX) { toast(`${file.name} is over 19 MB. Zip it smaller or send it from the PC.`, true); continue; }
+    S.uploading++;
+    renderAttachments();
+    try {
+      const res = await api("/api/upload?name=" + encodeURIComponent(file.name), {
+        method: "POST",
+        body: file,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+      const data = (await res.json().catch(() => ({}))) as { id?: string; name?: string; kind?: string; detail?: string };
+      if (!res.ok || !data.id) throw new Error(data.detail || `Error ${res.status}`);
+      S.pendingFiles.push({ id: data.id, name: data.name || file.name, kind: data.kind || "file" });
+    } catch (e) {
+      toast(`Couldn't send ${file.name}: ${(e as Error).message}`, true);
+    } finally {
+      S.uploading--;
+      renderAttachments();
+    }
+  }
+  for (const file of all.filter((f) => f.type.startsWith("image/")).slice(0, 4 - S.pending.length)) {
+    try {
+      S.pending.push(await shrink(file));
+    } catch {
+      toast("Couldn't read that picture.", true);
+    }
+  }
+  renderAttachments();
+}
+
+function shrink(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const max = 1280;
+      const r = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * r);
+      c.height = Math.round(img.height * r);
+      c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL("image/jpeg", 0.82).split(",")[1]);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("bad image")); };
+    img.src = url;
+  });
+}
+
+function renderAttachments() {
+  const box = $("attachments");
+  box.hidden = !S.pending.length && !S.pendingFiles.length && !S.uploading;
+  box.replaceChildren(
+    ...S.pending.map((b, i) => {
+      const d = h("div", "att");
+      const img = h("img");
+      img.src = "data:image/jpeg;base64," + b;
+      d.appendChild(img);
+      d.appendChild(button("✕", "", () => { S.pending.splice(i, 1); renderAttachments(); }));
+      return d;
+    }),
+    ...S.pendingFiles.map((f, i) => {
+      const d = h("div", "att file");
+      d.appendChild(h("span", "", (f.kind === "folder" ? "📁 " : "📎 ") + f.name));
+      d.appendChild(button("✕", "", () => { S.pendingFiles.splice(i, 1); renderAttachments(); }));
+      return d;
+    }),
+    ...(S.uploading ? [h("div", "att file", "Sending…")] : [])
+  );
+}
+
+// ------------------------------------------------------------------ voice in
+
+let recording = false;
+let recCtx: AudioContext | null = null;
+let recStream: MediaStream | null = null;
+let recNode: ScriptProcessorNode | null = null;
+let recChunks: Float32Array[] = [];
+let recRate = 48000;
+let recStarted = 0;
+let lastVoice = 0;
+let heardVoice = false;
+let holdMode = false;
+
+function voiceSupported(): boolean {
+  return !!(window.isSecureContext && navigator.mediaDevices?.getUserMedia);
+}
+
+async function startRecording() {
+  if (recording) return;
+  if (!voiceSupported()) {
+    $<HTMLTextAreaElement>("input").focus();
+    toast(location.protocol === "http:" ? "Voice needs the secure (https) address. For now, use your keyboard's mic." : "This browser can't record audio. Use your keyboard's mic.", true);
+    return;
+  }
+  unlockAudio();
+  stopSpeaking();
+  if (S.mode === "talk") send({ type: "talk_stop" });
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch {
+    toast("Allow the microphone to talk to Zuvo.", true);
+    return;
+  }
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  recCtx = new Ctx();
+  recRate = recCtx.sampleRate;
+  const src = recCtx.createMediaStreamSource(recStream);
+  recNode = recCtx.createScriptProcessor(4096, 1, 1);
+  recChunks = [];
+  heardVoice = false;
+  recStarted = lastVoice = Date.now();
+  recNode.onaudioprocess = (e) => {
+    const data = e.inputBuffer.getChannelData(0);
+    recChunks.push(new Float32Array(data));
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    drawLevel(rms);
+    if (rms > 0.02) { lastVoice = Date.now(); heardVoice = true; }
+    const now = Date.now();
+    // Tap mode ends itself: a second and a bit of quiet after speech, or 30 s at most.
+    if (!holdMode && ((heardVoice && now - lastVoice > 1300) || now - recStarted > 30000 || (!heardVoice && now - recStarted > 8000))) stopRecording(true);
+  };
+  src.connect(recNode);
+  recNode.connect(recCtx.destination);
+  recording = true;
+  send({ type: "action", name: "warm_voice", args: {} });
+  $("micBtn").classList.add("rec");
+  vibrate(30);
+}
+
+function stopRecording(keep: boolean) {
+  if (!recording) return;
+  recording = false;
+  $("micBtn").classList.remove("rec");
+  drawLevel(0);
+  try { recNode?.disconnect(); } catch { /* already */ }
+  recStream?.getTracks().forEach((t) => t.stop());
+  const ctx = recCtx;
+  recCtx = null;
+  ctx?.close().catch(() => undefined);
+  const chunks = recChunks;
+  recChunks = [];
+  if (!keep || !heardVoice) return;
+  const wav = encodeWav(chunks, recRate, 16000);
+  transcribe(wav);
+}
+
+function encodeWav(chunks: Float32Array[], rate: number, target: number): Blob {
+  let len = 0;
+  for (const c of chunks) len += c.length;
+  const all = new Float32Array(len);
+  let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  const ratio = rate / target;
+  const outLen = Math.floor(all.length / ratio);
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    // average the samples that fold into this one (a simple low-pass before decimating)
+    const start = Math.floor(i * ratio);
+    const end = Math.min(all.length, Math.floor((i + 1) * ratio));
+    let s = 0;
+    for (let j = start; j < end; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, s / Math.max(1, end - start)));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const dv = new DataView(buf);
+  const w = (off: number, str: string) => { for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i)); };
+  w(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, target, true); dv.setUint32(28, target * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  w(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function transcribe(wav: Blob) {
+  setLive("Listening back…");
+  try {
+    const res = await api("/api/stt", { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Couldn't understand that.");
+    const text = String(data.text || "").trim();
+    setLive("");
+    if (!text) return toast("I didn't catch that.");
+    if (S.autoSend) submitText(text);
+    else {
+      const input = $<HTMLTextAreaElement>("input");
+      input.value = (input.value ? input.value + " " : "") + text;
+      autoGrow();
+      input.focus();
+    }
+  } catch (e) {
+    setLive("");
+    toast((e as Error).message, true);
+  }
+}
+
+function drawLevel(rms: number) {
+  const c = $<HTMLCanvasElement>("micLevel");
+  const g = c.getContext("2d");
+  if (!g) return;
+  g.clearRect(0, 0, c.width, c.height);
+  if (!rms) return;
+  const r = 33 + Math.min(1, rms * 8) * 24;
+  g.beginPath();
+  g.arc(60, 60, r, 0, Math.PI * 2);
+  g.fillStyle = "rgba(255,122,110,0.18)";
+  g.fill();
+}
+
+// ------------------------------------------------------------------ voice out
+
+const player = new Audio();
+let audioUnlocked = false;
+const speechQueue: string[] = [];
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  // iOS only lets a page play sound after a tap: a silent play inside the tap unlocks the element for later.
+  player.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+  player.play().catch(() => undefined);
+}
+function stopSpeaking() {
+  speechQueue.length = 0;
+  talkQueue.length = 0;
+  talkParts.clear();
+  try { player.pause(); } catch { /* nothing playing */ }
+  try { speechSynthesis.cancel(); } catch { /* no system voice */ }
+}
+async function speak(text: string) {
+  if (!text.trim()) return;
+  try {
+    const res = await api("/api/tts", { method: "POST", body: JSON.stringify({ text }) });
+    if (!res.ok) throw new Error("tts");
+    const blob = await res.blob();
+    enqueueAudio(URL.createObjectURL(blob));
+  } catch {
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      speechSynthesis.speak(u);
+    } catch { /* no voice at all */ }
+  }
+}
+function enqueueAudio(url: string) {
+  speechQueue.push(url);
+  if (player.paused || player.ended || !player.src.startsWith("blob:")) playNext();
+}
+function playNext() {
+  const next = speechQueue.shift();
+  if (!next) return;
+  player.src = next;
+  player.onended = () => { URL.revokeObjectURL(next); playNext(); };
+  player.play().catch(() => playNext());
+}
+
+// Talk mode: sentences arrive as audio (sometimes in pieces), in order.
+const talkParts = new Map<number, string[]>();
+const talkQueue: number[] = [];
+function talkChunk(seq: number, text: string, audio: string | null, streamed: boolean) {
+  if (!audio) {
+    if (text) {
+      try { speechSynthesis.speak(new SpeechSynthesisUtterance(text)); } catch { /* none */ }
+    }
+    return;
+  }
+  talkParts.set(seq, [audio]);
+  if (!streamed) flushTalk(seq);
+}
+function talkAudio(seq: number, audio: string | null, final: boolean) {
+  const parts = talkParts.get(seq) || [];
+  if (audio) parts.push(audio);
+  talkParts.set(seq, parts);
+  if (final) flushTalk(seq);
+}
+function flushTalk(seq: number) {
+  const parts = talkParts.get(seq);
+  talkParts.delete(seq);
+  if (!parts?.length) return;
+  const bytes = parts.map((b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0)));
+  enqueueAudio(URL.createObjectURL(new Blob(bytes, { type: "audio/mpeg" })));
+  talkQueue.push(seq);
+}
+
+// ------------------------------------------------------------------ approvals
+
+const PROOF_OPS: Record<string, string> = { create: "New", modify: "Change", move: "Move", delete: "Remove", mkdir: "New folder", rmdir: "Remove folder", unsafe: "Can't apply" };
+
+function proofCard(p: Proof): HTMLElement {
+  const open = S.proofOpen.has(p.id);
+  const card = h("div", `approval proof ${p.verdict}`);
+  card.dataset.proof = p.id;
+  const verdict = { pass: "Checker passed", fail: "Checker found problems", unsure: "Checker unsure" }[p.verdict] || "Checked";
+  card.appendChild(h("h4", "", `Proof ready · ${verdict}`));
+  card.appendChild(h("p", "reason", p.goal));
+  const counts = Object.entries(p.counts || {}).map(([k, n]) => `${n} ${(PROOF_OPS[k] || k).toLowerCase()}`).join(", ");
+  card.appendChild(h("p", "pmeta", `${p.kind === "web" ? "Web form" : counts || "no changes"} · rehearsed on copies, nothing real changed yet · checked by ${p.judge || "code"}`));
+  if (p.reasons?.length) card.appendChild(h("p", "pwhy", p.reasons.slice(0, open ? 6 : 1).join(" ")));
+  const pics = h("div", "ppics");
+  const pic = (b64: string | undefined, label: string) => {
+    if (!b64) return;
+    const f = h("figure");
+    const img = h("img");
+    img.src = "data:image/jpeg;base64," + b64;
+    img.alt = label;
+    f.append(img, h("figcaption", "", label));
+    pics.appendChild(f);
+  };
+  if (p.kind === "web" && p.web) {
+    pic(p.web.before, "Before");
+    pic(p.web.screenshot, "Filled in (not sent)");
+    if (pics.childElementCount) card.appendChild(pics);
+    for (const r of (p.web.blocked || []).slice(0, open ? 5 : 1)) card.appendChild(h("pre", "", `Would send ${r.method} ${r.url}\n${r.body}`));
+  } else {
+    const ul = h("ul", "pchanges");
+    for (const c of (p.changes || []).slice(0, open ? 60 : 3)) {
+      const name = (x?: string) => String(x || "").split(/[\\/]/).filter(Boolean).slice(-2).join("/");
+      const li = h("li", "", `${PROOF_OPS[c.op] || c.op}: ${c.op === "move" ? name(c.from) + " → " : ""}${name(c.path)}`);
+      if (open && c.diff) li.appendChild(h("pre", "", c.diff));
+      ul.appendChild(li);
+      pic(c.before_img, "Before");
+      pic(c.after_img, "After");
+    }
+    card.appendChild(ul);
+    if (pics.childElementCount) card.appendChild(pics);
+    if (!open && p.total > 3) card.appendChild(h("p", "pmeta", `and ${p.total - 3} more`));
+  }
+  if (open) for (const c of p.checks || []) card.appendChild(h("p", "pmeta", `${c.ok === false ? "✗" : c.ok ? "✓" : "•"} ${c.name}: ${c.detail}`));
+  const row = h("div", "row");
+  row.appendChild(button(open ? "Less" : "Evidence", "ghost", () => {
+    if (open) S.proofOpen.delete(p.id);
+    else {
+      S.proofOpen.add(p.id);
+      send({ type: "action", name: "proof_get", args: { id: p.id } });
+    }
+    renderApprovals();
+  }));
+  row.appendChild(button("Reject", "ghost danger", () => decideProof(p.id, false)));
+  row.appendChild(button(p.verdict === "fail" ? "Approve anyway" : "Approve", "btn good", () => decideProof(p.id, true)));
+  card.appendChild(row);
+  return card;
+}
+
+function decideProof(id: string, approved: boolean) {
+  vibrate(20);
+  if (!send({ type: "action", name: "proof_decide", args: { id, approved } })) {
+    apiJson("/api/proof/decide", { id, approved }).then(() => toast(approved ? "Applied on your PC." : "Rejected.")).catch(() => toast("Couldn't reach your PC.", true));
+  }
+  const p = S.proofs.get(id);
+  if (p) p.status = approved ? "applying" : "rejected";
+  renderApprovals();
+}
+
+let approvalTimer = 0;
+function renderApprovals() {
+  const box = $("approvals");
+  const items = [...S.confirms.values()];
+  const proofs = [...S.proofs.values()].filter((p) => p.status === "pending").sort((a, b) => b.created - a.created).slice(0, 3);
+  box.replaceChildren(
+    ...proofs.map(proofCard),
+    ...items.map((c) => {
+      const card = h("div", "approval");
+      card.dataset.id = c.id;
+      card.appendChild(h("h4", "", "Approve this?"));
+      card.appendChild(h("p", "reason", c.reason || String(c.name || "").replace(/_/g, " ")));
+      const args = c.args && Object.keys(c.args).length ? c.args : null;
+      if (args) {
+        const d = h("details");
+        d.appendChild(h("summary", "", `Details (${String(c.name).replace(/_/g, " ")})`));
+        d.appendChild(h("pre", "", Object.entries(args).map(([k, v]) => `${k}: ${v}`).join("\n")));
+        card.appendChild(d);
+      }
+      const row = h("div", "row");
+      row.appendChild(button("Deny", "ghost danger", () => answer(c.id, false)));
+      row.appendChild(button("Approve", "btn good", () => answer(c.id, true)));
+      card.appendChild(row);
+      if (c.timeout) {
+        const t = h("div", "timer");
+        const bar = h("i");
+        bar.dataset.end = String((c.seen || Date.now()) + c.timeout * 1000);
+        bar.dataset.total = String(c.timeout * 1000);
+        t.appendChild(bar);
+        card.appendChild(t);
+      }
+      return card;
+    })
+  );
+  clearInterval(approvalTimer);
+  if (items.length) {
+    approvalTimer = window.setInterval(() => {
+      box.querySelectorAll<HTMLElement>(".timer i").forEach((bar) => {
+        const left = Math.max(0, Number(bar.dataset.end) - Date.now());
+        bar.style.transform = `scaleX(${left / Number(bar.dataset.total)})`;
+        if (!left) bar.closest<HTMLElement>(".approval")?.remove();
+      });
+    }, 250);
+  }
+  const n = items.length + proofs.length + [...S.teams.values(), ...S.jobs.values()].filter(isLive).length;
+  const badge = $("taskBadge");
+  badge.hidden = !n;
+  badge.textContent = String(n);
+  try { (navigator as unknown as { setAppBadge?: (n: number) => Promise<void> }).setAppBadge?.(items.length).catch(() => undefined); } catch { /* unsupported */ }
+}
+
+function answer(id: string, approved: boolean) {
+  vibrate(20);
+  if (!send({ type: "confirm", id, approved })) {
+    apiJson("/api/confirm", { id, approved }).then(() => toast(approved ? "Approved." : "Denied.")).catch(() => toast("Couldn't reach your PC.", true));
+  }
+  S.confirms.delete(id);
+  renderApprovals();
+}
+
+// ------------------------------------------------------------------ tasks
+
+const isLive = (x: { status: string }) => ["planning", "running", "merging", "queued"].includes(x.status);
+
+function renderTasks() {
+  const teams = [...S.teams.values()].sort((a, b) => b.started - a.started);
+  const tl = $("teamList");
+  tl.replaceChildren(...(teams.length ? teams.map(teamCard) : [h("li", "empty", "No teams yet. Hand off something big above.")]));
+  const jobs = [...S.jobs.values()].sort((a, b) => b.started - a.started).slice(0, 12);
+  const jl = $("jobList");
+  jl.replaceChildren(...(jobs.length ? jobs.map(jobCard) : [h("li", "empty", 'No background jobs. Try: "in the background, tidy my Downloads folder".')]));
+  const rl = $("reminderList");
+  rl.replaceChildren(
+    ...(S.reminders.length
+      ? S.reminders.map((r) => {
+          const li = h("li", "item");
+          const head = h("div", "itemHead");
+          head.appendChild(h("div", "itemTitle", r.label || r.text));
+          head.appendChild(h("span", "tag", r.kind || "reminder"));
+          li.appendChild(head);
+          const due = r.when || (r.due_at ? new Date(r.due_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "");
+          if (due) li.appendChild(h("div", "itemSub", due));
+          return li;
+        })
+      : [h("li", "empty", "Nothing scheduled.")])
+  );
+  renderApprovals();
+}
+
+function teamCard(t: Team): HTMLLIElement {
+  const li = h("li", "item" + (t.agents?.some((a) => a.waiting) ? " attn" : ""));
+  const head = h("div", "itemHead");
+  head.appendChild(h("div", "itemTitle", t.title || t.goal));
+  head.appendChild(h("span", "tag " + t.status, t.status));
+  li.appendChild(head);
+  const done = (t.agents || []).filter((a) => a.status === "done").length;
+  li.appendChild(h("div", "itemSub", `${t.agents?.length || 0} agents · ${done} done · ${ago(t.started)}${t.source && t.source !== "you" ? " · " + t.source : ""}`));
+  if (t.providers && t.providers.length > 1) li.appendChild(h("div", "itemSub", `AI team: ${t.providers.join(", ")}${t.checked_by ? ` · checked by ${t.checked_by}` : ""}${t.issues && t.issues.length ? ` · ${t.issues.length} fix(es)` : ""}`));
+  if (t.agents?.length) {
+    const prog = h("div", "progress");
+    const bar = h("i");
+    bar.style.width = `${Math.round((done / t.agents.length) * 100)}%`;
+    prog.appendChild(bar);
+    li.appendChild(prog);
+    const box = h("div", "agents");
+    for (const a of t.agents) {
+      const row = h("div", "agent " + (a.waiting ? "waiting" : a.status));
+      const ah = h("div", "itemHead");
+      ah.appendChild(h("div", "itemTitle", a.title + (a.provider ? ` · ${a.provider}` : "")));
+      ah.appendChild(h("span", "tag " + (a.waiting ? "waiting" : a.status), a.waiting ? "needs OK" : a.status));
+      row.appendChild(ah);
+      const sub = a.waiting || a.screen_wait ? (a.waiting || `waiting for the screen (${a.screen_wait})`) : a.step || (a.status === "done" ? a.result.slice(0, 120) : "");
+      if (sub) row.appendChild(h("div", "itemSub", sub));
+      box.appendChild(row);
+    }
+    li.appendChild(box);
+  }
+  if (t.result && !isLive(t)) {
+    const d = h("details");
+    d.appendChild(h("summary", "", "Result"));
+    d.appendChild(h("div", "itemBody", t.result));
+    li.appendChild(d);
+  }
+  if (isLive(t)) {
+    const act = h("div", "itemActions");
+    act.appendChild(button("Cancel team", "ghost danger small", () => { if (confirm("Cancel this team?")) send({ type: "action", name: "cancel_team", args: { id: t.id } }); }));
+    li.appendChild(act);
+  }
+  return li;
+}
+
+function jobCard(j: Job): HTMLLIElement {
+  const li = h("li", "item" + (j.waiting ? " attn" : ""));
+  const head = h("div", "itemHead");
+  head.appendChild(h("div", "itemTitle", j.title));
+  const st = j.paused ? "paused" : j.waiting ? "waiting" : j.status;
+  head.appendChild(h("span", "tag " + st, j.waiting ? "needs OK" : st));
+  li.appendChild(head);
+  const sub = j.waiting || j.step || (isLive(j) ? "Starting…" : "");
+  li.appendChild(h("div", "itemSub", `${sub ? sub + " · " : ""}${j.steps || 0} steps · ${ago(j.started)}`));
+  if (j.result && !isLive(j)) {
+    const d = h("details");
+    d.appendChild(h("summary", "", "Result"));
+    d.appendChild(h("div", "itemBody", j.result));
+    li.appendChild(d);
+  }
+  if (isLive(j)) {
+    const act = h("div", "itemActions");
+    act.appendChild(button(j.paused ? "Resume" : "Pause", "ghost small", () => send({ type: "action", name: j.paused ? "resume_job" : "pause_job", args: { id: j.id } })));
+    act.appendChild(button("Cancel", "ghost danger small", () => send({ type: "action", name: "cancel_job", args: { id: j.id } })));
+    li.appendChild(act);
+  }
+  return li;
+}
+
+// ------------------------------------------------------------------ screen
+
+let screenFps = Number(store.get("fps") || "1");
+let screenQ = store.get("quality") || "std";
+let screenMonitor = 1;
+let screenTimer = 0;
+let screenBusy = false;
+let lastScreenUrl = "";
+let screenFails = 0;
+const QUALITY: Record<string, { w: number; q: number }> = { data: { w: 720, q: 45 }, std: { w: 1100, q: 60 }, hd: { w: 1700, q: 72 } };
+
+function screenLoop() {
+  clearTimeout(screenTimer);
+  if (S.tab !== "screen" || document.visibilityState !== "visible" || !S.token) return;
+  if (!S.screenAllowed) {
+    $("screenEmpty").hidden = false;
+    $("screenEmpty").textContent = "Screen viewing is switched off on the PC (Settings > Phone).";
+    return;
+  }
+  grabScreen().finally(() => {
+    if (screenFps > 0) screenTimer = window.setTimeout(screenLoop, Math.max(250, 1000 / screenFps));
+  });
+}
+
+async function grabScreen() {
+  if (screenBusy) return;
+  screenBusy = true;
+  const { w, q } = QUALITY[screenQ] || QUALITY.std;
+  const width = Math.min(w, Math.round(window.innerWidth * (window.devicePixelRatio || 1) * ($("screenWrap").classList.contains("zoom") ? 2.2 : 1)) || w);
+  try {
+    const res = await api(`/api/screen?w=${Math.max(480, width)}&q=${q}&monitor=${screenMonitor}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Couldn't get the screen.");
+    }
+    const count = Number(res.headers.get("x-monitors") || "1");
+    renderMonitors(count);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const img = $<HTMLImageElement>("screenImg");
+    img.onload = () => { if (lastScreenUrl && lastScreenUrl !== url) URL.revokeObjectURL(lastScreenUrl); lastScreenUrl = url; };
+    img.src = url;
+    $("screenEmpty").hidden = true;
+    screenFails = 0;
+  } catch (e) {
+    screenFails++;
+    if (screenFails > 1 || !lastScreenUrl) {
+      $("screenEmpty").hidden = false;
+      $("screenEmpty").textContent = (e as Error).message;
+    }
+  } finally {
+    screenBusy = false;
+  }
+}
+
+function showScreenB64(b64: string) {
+  $<HTMLImageElement>("screenImg").src = "data:image/jpeg;base64," + b64;
+  $("screenEmpty").hidden = true;
+}
+
+let monitorsShown = 0;
+function renderMonitors(count: number) {
+  if (count === monitorsShown) return;
+  monitorsShown = count;
+  const sel = $<HTMLSelectElement>("monitorSel");
+  sel.hidden = count < 2;
+  sel.replaceChildren(...Array.from({ length: count }, (_, i) => { const o = h("option", "", `Screen ${i + 1}`); o.value = String(i + 1); return o; }));
+  sel.value = String(screenMonitor);
+}
+
+// ------------------------------------------------------------------ urgent alerts and desktop controls
+
+function renderUrgent() {
+  const box = $("urgent");
+  const first = Array.from(S.urgent.values())[0];
+  box.hidden = !first;
+  if (!first) return;
+  $("urgentTitle").textContent = `${S.name} needs you` + (S.urgent.size > 1 ? ` (${S.urgent.size})` : "");
+  $("urgentText").textContent = first.text;
+  box.dataset.id = first.id;
+}
+
+function ackUrgent() {
+  const id = $("urgent").dataset.id || "";
+  if (!id) return;
+  send({ type: "urgent_ack", id });
+  S.urgent.delete(id);
+  renderUrgent();
+  vibrate(20);
+}
+
+function control(action: string, args: Record<string, unknown> = {}) {
+  if (!send({ type: "action", name: "pc_control", args: { action, args } })) toast("Not connected to your PC.", true);
+  vibrate(15);
+}
+
+function renderControls() {
+  const c = S.controls;
+  $("ctlCard").hidden = !c;
+  if (!c) return;
+  $("ctlButtons").replaceChildren(...c.buttons.map((b) => button(b.label, "ghost small", () => control(b.id))));
+  const quick = ["enter", "esc", "tab", "backspace", "up", "down", "left", "right", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+s"].filter((k) => c.keys.includes(k));
+  $("ctlKeys").replaceChildren(...quick.map((k) => button(k.replace("ctrl+", "Ctrl+").replace(/^\w/, (x) => x.toUpperCase()), "ghost small", () => control("key", { keys: k }))));
+  $("ctlTypeForm").hidden = !c.remote_input;
+  $("ctlKeys").hidden = !c.remote_input;
+  $<HTMLInputElement>("ctlTap").disabled = !c.remote_input;
+  if (!c.remote_input && S.controlTap) setControlTap(false);
+  $("ctlLockJarvis").textContent = c.locked ? "🛡 Zuvo is locked (unlock it at the PC)" : "🛡 Lock Zuvo (only the PC can unlock)";
+  ($("ctlLockJarvis") as HTMLButtonElement).disabled = c.locked;
+  $("ctlNote").textContent = c.locked
+    ? "Locked: Zuvo won't change anything until you unlock it at the PC."
+    : c.remote_input ? "Taps, typing and keys go to your PC. They pause while Zuvo is using the screen." : "Tapping and typing from the phone are off on the PC.";
+}
+
+function setControlTap(on: boolean) {
+  S.controlTap = on;
+  $<HTMLInputElement>("ctlTap").checked = on;
+  $("screenWrap").classList.toggle("control", on);
+  if (on && screenFps === 0) { screenFps = 1; screenLoop(); }
+}
+
+function tapScreen(e: MouseEvent) {
+  if (!S.controlTap) return;
+  const img = $<HTMLImageElement>("screenImg");
+  const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const x = (e.clientX - r.left) / r.width;
+  const y = (e.clientY - r.top) / r.height;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  control("tap", { x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000, monitor: screenMonitor });
+  window.setTimeout(grabScreen, 350);
+}
+
+// ------------------------------------------------------------------ memories and connections
+
+let memSearchTimer = 0;
+function loadMemories() {
+  send({ type: "action", name: "memory_list", args: { query: $<HTMLInputElement>("memSearch").value.trim(), kind: S.memKind } });
+}
+
+function renderMemories() {
+  const kinds = $("memKinds");
+  const labels: Record<string, string> = { "": "All", fact: "Facts", preference: "Preferences", person: "People", project: "Projects", episode: "Done before" };
+  kinds.replaceChildren(
+    ...Object.entries(labels).map(([k, label]) => {
+      const n = k ? S.memCounts[k] : undefined;
+      const b = button(label + (n ? ` ${n}` : ""), "chip" + (S.memKind === k ? " on" : ""), () => { S.memKind = k; loadMemories(); renderMemories(); });
+      return b;
+    })
+  );
+  const list = $("memList");
+  if (!S.memories.length) {
+    list.replaceChildren(h("li", "empty", $<HTMLInputElement>("memSearch").value ? "Nothing matches." : "Nothing remembered yet. Zuvo learns as you talk, or teach it below."));
+    return;
+  }
+  list.replaceChildren(
+    ...S.memories.map((m) => {
+      const li = h("li", "item mem");
+      const head = h("div", "itemHead");
+      const star = button(m.pinned ? "★" : "☆", "star" + (m.pinned ? " on" : ""), () => send({ type: "action", name: "memory_update", args: { id: m.id, pinned: !m.pinned } }));
+      star.setAttribute("aria-label", m.pinned ? "Unpin" : "Pin");
+      head.appendChild(star);
+      head.appendChild(h("div", "memText", m.text));
+      li.appendChild(head);
+      const sub = h("div", "itemActions");
+      sub.appendChild(h("span", "tag", m.kind));
+      sub.appendChild(h("span", "itemSub", m.when || ""));
+      const del = button("Forget", "ghost danger small", () => {
+        if (confirm("Forget this?\n\n" + m.text)) send({ type: "action", name: "memory_delete", args: { id: m.id } });
+      });
+      del.style.marginLeft = "auto";
+      sub.appendChild(del);
+      li.appendChild(sub);
+      return li;
+    })
+  );
+}
+
+function renderConns() {
+  const list = $("connList");
+  if (!S.conns.length) {
+    list.replaceChildren(h("li", "empty", "No connections set up. Add them on the PC in Settings > Connections."));
+    return;
+  }
+  const sorted = [...S.conns].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name));
+  list.replaceChildren(
+    ...sorted.map((c) => {
+      const li = h("li", "item conn");
+      const head = h("div", "itemHead");
+      const left = h("div", "row");
+      left.appendChild(h("span", "dot" + (c.error ? " err" : c.connected ? " on" : "")));
+      left.appendChild(h("div", "itemTitle", c.name));
+      head.appendChild(left);
+      head.appendChild(h("span", "tag" + (c.connected ? " connected" : ""), c.connected ? "connected" : "not set up"));
+      li.appendChild(head);
+      li.appendChild(h("div", "itemSub", c.error || c.account || c.blurb || c.category));
+      if (c.connected) {
+        if (c.tools?.length) li.appendChild(h("div", "itemSub", "Can: " + c.tools.slice(0, 6).map((t) => t.replace(/_/g, " ")).join(" · ")));
+        const act = h("div", "itemActions");
+        act.appendChild(button("Test", "ghost small", () => { send({ type: "action", name: "connection_test", args: { id: c.id } }); toast(`Testing ${c.name}…`); }));
+        li.appendChild(act);
+      }
+      return li;
+    })
+  );
+}
+
+// ------------------------------------------------------------------ notifications
+
+function pushSupported(): boolean {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.isSecureContext;
+}
+
+function urlB64ToUint8(b64: string): Uint8Array {
+  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function subscribePush(quiet = false) {
+  try {
+    if (!pushSupported()) throw new Error(isIOS() && !isStandalone() ? "On iPhone, add Zuvo to your Home Screen first (Share > Add to Home Screen), then turn notifications on from there." : "Notifications need the secure (https) address.");
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") throw new Error("Notifications are blocked for this app in your phone's settings.");
+    const { available, key } = await apiJson<{ available: boolean; key: string }>("/api/push/key");
+    if (!available) throw new Error("Push isn't set up on the PC (install the 'cryptography' package: run setup-jarvis.bat again).");
+    await kvSet("vapid", key);
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const current = sub.options?.applicationServerKey;
+      if (current && btoa(String.fromCharCode(...new Uint8Array(current))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== key) {
+        await sub.unsubscribe();
+        sub = null;
+      }
+    }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8(key) as BufferSource });
+    await apiJson("/api/push/subscribe", { subscription: sub.toJSON() });
+    S.pushOn = true;
+    if (!quiet) toast("Notifications on.");
+  } catch (e) {
+    if (!quiet) toast((e as Error).message, true);
+  }
+  renderPhone();
+}
+
+async function unsubscribePush() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    await sub?.unsubscribe();
+    await apiJson("/api/push/unsubscribe", {});
+    S.pushOn = false;
+    toast("Notifications off.");
+  } catch (e) {
+    toast((e as Error).message, true);
+  }
+  renderPhone();
+}
+
+/** While the app is open but in the background (and before the OS suspends it), a local notification. */
+function localNotify(title: string, body: string, tag: string) {
+  if (document.visibilityState === "visible" || S.pushOn) return; // on screen, or push will cover it
+  if (!("Notification" in window) || Notification.permission !== "granted" || !("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, { body, tag, icon: "icon-192.png", badge: "favicon.png" })).catch(() => undefined);
+}
+
+// ------------------------------------------------------------------ install
+
+let installEvent: (Event & { prompt: () => Promise<void> }) | null = null;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const isStandalone = () => window.matchMedia?.("(display-mode: standalone)").matches || (navigator as unknown as { standalone?: boolean }).standalone === true;
+
+function renderPhone() {
+  $<HTMLInputElement>("optSpeak").checked = S.speak;
+  $<HTMLInputElement>("optAutoSend").checked = S.autoSend;
+  $("speakBtn").setAttribute("aria-pressed", String(S.speak));
+  $("speakBtn").textContent = S.speak ? "🔊 Speak" : "🔈 Speak";
+  const name = $<HTMLInputElement>("devName");
+  if (document.activeElement !== name) name.value = S.device.name || "";
+  const pb = $<HTMLButtonElement>("pushBtn");
+  pb.textContent = S.pushOn ? "Turn off" : "Turn on";
+  $("pushTestBtn").hidden = !S.pushOn;
+  const hint = $("pushHint");
+  if (!window.isSecureContext) hint.textContent = "Notifications need the secure address (Tailscale or your own HTTPS). On plain Wi-Fi, approvals still show here while the app is open.";
+  else if (isIOS() && !isStandalone()) hint.textContent = "On iPhone, add Zuvo to your Home Screen first, then turn notifications on from there.";
+  else if (!S.pushAvailable) hint.textContent = "Push isn't available on the PC yet. Run setup-jarvis.bat again to install it.";
+  else hint.textContent = S.pushOn ? "On: approvals (with Approve/Deny buttons on Android), finished tasks and reminders reach you even with the app closed." : "Get approvals, finished tasks and reminders even when the app is closed.";
+
+  const ih = $("installHint");
+  const ib = $("installBtn");
+  if (isStandalone()) { ih.textContent = "Installed. Open Zuvo from your home screen."; ib.hidden = true; }
+  else if (!window.isSecureContext) { ih.textContent = "To install it as an app, open the secure address (see the PC's Settings > Phone). On plain Wi-Fi you can still use it here, or add a bookmark."; ib.hidden = true; }
+  else if (isIOS()) { ih.textContent = "In Safari: tap Share, then Add to Home Screen."; ib.hidden = true; }
+  else if (installEvent) { ih.textContent = "Add Zuvo to your home screen: it opens full screen, like any app."; ib.hidden = false; }
+  else { ih.textContent = "In your browser's menu, choose Install app or Add to Home screen."; ib.hidden = true; }
+
+  $("linkInfo").textContent =
+    location.protocol === "https:"
+      ? `Connected securely through ${location.host}. Works anywhere your phone has internet.`
+      : `Connected over your Wi-Fi (${location.host}). Away from home, use the secure address shown on the PC.`;
+  const banner = $("banner");
+  if (!window.isSecureContext && !store.get("httpOk")) {
+    banner.hidden = false;
+    banner.replaceChildren(
+      document.createTextNode("Wi-Fi link: chat, approvals and the screen work. Voice, install and notifications need the secure address (PC: Settings > Phone). "),
+      button("Got it", "ghost small", () => { store.set("httpOk", "1"); banner.hidden = true; })
+    );
+  } else banner.hidden = true;
+}
+
+// ------------------------------------------------------------------ tabs
+
+function setTab(tab: string) {
+  S.tab = tab;
+  document.querySelectorAll<HTMLElement>(".tab").forEach((t) => (t.hidden = t.dataset.tab !== tab));
+  document.querySelectorAll<HTMLElement>("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+  if (tab === "screen") screenLoop();
+  else clearTimeout(screenTimer);
+  if (tab === "more") loadMemories();
+  if (tab === "chat") { const f = $("feed"); f.scrollTop = f.scrollHeight; }
+}
+
+function setPane(pane: string) {
+  document.querySelectorAll<HTMLElement>("#moreSeg button").forEach((b) => b.classList.toggle("on", b.dataset.pane === pane));
+  document.querySelectorAll<HTMLElement>(".pane").forEach((p) => (p.hidden = p.id !== "pane-" + pane));
+  if (pane === "memories") loadMemories();
+}
+
+function setMode(mode: "do" | "talk") {
+  S.mode = mode;
+  store.set("mode", mode);
+  $("modeDo").classList.toggle("on", mode === "do");
+  $("modeTalk").classList.toggle("on", mode === "talk");
+  $("modeDo").setAttribute("aria-pressed", String(mode === "do"));
+  $("modeTalk").setAttribute("aria-pressed", String(mode === "talk"));
+  $<HTMLTextAreaElement>("input").placeholder = mode === "talk" ? "Chat with Zuvo…" : "Ask Zuvo to do anything…";
+  if (mode === "talk" && !S.speak) { S.speak = true; store.set("speak", "1"); renderPhone(); }
+}
+
+function autoGrow() {
+  const t = $<HTMLTextAreaElement>("input");
+  t.style.height = "auto";
+  t.style.height = Math.min(140, t.scrollHeight) + "px";
+}
+
+// ------------------------------------------------------------------ wiring
+
+function wire() {
+  $("pairForm").addEventListener("submit", pair);
+  $("composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const t = $<HTMLTextAreaElement>("input");
+    submitText(t.value);
+    t.value = "";
+    autoGrow();
+  });
+  const input = $<HTMLTextAreaElement>("input");
+  input.addEventListener("input", autoGrow);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !("ontouchstart" in window)) {
+      e.preventDefault();
+      $<HTMLFormElement>("composer").requestSubmit();
+    }
+  });
+  $("attachBtn").addEventListener("click", () => $<HTMLInputElement>("fileInput").click());
+  $<HTMLInputElement>("fileInput").addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    addPictures(inp.files).finally(() => (inp.value = ""));
+  });
+  $("stopBtn").addEventListener("click", () => { send({ type: "stop" }); stopSpeaking(); setLive(""); vibrate(20); });
+
+  // Mic: tap to talk (it stops by itself when you pause), or press and hold and let go when done.
+  const mic = $("micBtn");
+  let downAt = 0;
+  mic.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    downAt = Date.now();
+    if (recording) { stopRecording(true); downAt = 0; return; }
+    holdMode = false;
+    startRecording();
+  });
+  mic.addEventListener("pointerup", () => {
+    if (!downAt) return;
+    if (recording && Date.now() - downAt > 450) stopRecording(true); // it was a hold
+    downAt = 0;
+  });
+  mic.addEventListener("pointerleave", () => { if (recording && downAt && Date.now() - downAt > 450) stopRecording(true); downAt = 0; });
+  mic.addEventListener("contextmenu", (e) => e.preventDefault());
+  const holdTimer = () => { if (recording && downAt && Date.now() - downAt > 450) holdMode = true; };
+  setInterval(holdTimer, 150);
+
+  $("modeDo").addEventListener("click", () => setMode("do"));
+  $("modeTalk").addEventListener("click", () => setMode("talk"));
+  $("speakBtn").addEventListener("click", () => {
+    S.speak = !S.speak;
+    store.set("speak", S.speak ? "1" : "0");
+    if (!S.speak) stopSpeaking();
+    unlockAudio();
+    renderPhone();
+  });
+
+  document.querySelectorAll<HTMLElement>("#tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab || "chat")));
+  document.querySelectorAll<HTMLElement>("#moreSeg button").forEach((b) => b.addEventListener("click", () => setPane(b.dataset.pane || "memories")));
+
+  // Data entry: build a clear instruction from the card and send it (with any attached files) as a chat message.
+  const deFiles = () => {
+    const n = S.pendingFiles.length + S.pending.length;
+    $("deFiles").textContent = n ? `${n} attached` : "";
+  };
+  $("deAttach").addEventListener("click", () => $<HTMLInputElement>("fileInput").click());
+  $("fileInput").addEventListener("change", () => window.setTimeout(deFiles, 400));
+  const deSend = (checkOnly: boolean) => {
+    const src = $<HTMLTextAreaElement>("deSource").value.trim();
+    const target = $<HTMLInputElement>("deTarget").value.trim();
+    const req = $<HTMLInputElement>("deRequired").value.trim();
+    const hasFiles = S.pendingFiles.length + S.pending.length > 0;
+    if (!src && !hasFiles) return toast("Paste the rows or attach a file first.");
+    if (!checkOnly && !target) return toast("Say where the records should go.");
+    const parts = [
+      checkOnly
+        ? "Data entry check: go through these records and list every problem (missing values, bad emails, phones, dates, amounts, duplicates). Don't enter anything."
+        : `Data entry job: enter these records into ${target}. Check them first and tell me the problems, enter every record that is fine, read them back, and finish with how many went in and which were skipped and why.`,
+      req ? `Required fields: ${req}.` : "",
+      !checkOnly && /form|chrome|edge|browser|app|portal|website|site/i.test(target)
+        ? ($<HTMLInputElement>("deSubmit").checked ? "Submit each form after filling it." : "Fill each form but ask me before submitting.")
+        : "",
+      hasFiles ? "The records are in the attached file(s)." : "",
+      src ? `Records:\n${src}` : "",
+    ];
+    submitText(parts.filter(Boolean).join("\n"));
+    $<HTMLTextAreaElement>("deSource").value = "";
+    deFiles();
+    setTab("chat");
+  };
+  $("deBtn").addEventListener("click", () => deSend(false));
+  $("deCheckBtn").addEventListener("click", () => deSend(true));
+
+  $("teamBtn").addEventListener("click", () => {
+    const g = $<HTMLTextAreaElement>("teamGoal");
+    if (!g.value.trim()) return toast("Describe the task first.");
+    if (send({ type: "team", goal: g.value.trim() })) {
+      S.askedAt = Date.now();
+      g.value = "";
+      toast("Team started. Zuvo is splitting up the work.");
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("#fpsSeg button").forEach((b) => {
+    b.classList.toggle("on", Number(b.dataset.fps) === screenFps);
+    b.addEventListener("click", () => {
+      screenFps = Number(b.dataset.fps);
+      store.set("fps", String(screenFps));
+      document.querySelectorAll<HTMLElement>("#fpsSeg button").forEach((x) => x.classList.toggle("on", x === b));
+      screenLoop();
+    });
+  });
+  document.querySelectorAll<HTMLElement>("#qualSeg button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.q === screenQ);
+    b.addEventListener("click", () => {
+      screenQ = b.dataset.q || "std";
+      store.set("quality", screenQ);
+      document.querySelectorAll<HTMLElement>("#qualSeg button").forEach((x) => x.classList.toggle("on", x === b));
+      grabScreen();
+    });
+  });
+  $<HTMLSelectElement>("monitorSel").addEventListener("change", (e) => { screenMonitor = Number((e.target as HTMLSelectElement).value) || 1; grabScreen(); });
+  $("screenWrap").addEventListener("dblclick", () => { if (S.controlTap) return; $("screenWrap").classList.toggle("zoom"); grabScreen(); });
+  let lastTap = 0;
+  $("screenWrap").addEventListener("touchend", () => {
+    if (S.controlTap) return;
+    if (Date.now() - lastTap < 300) { $("screenWrap").classList.toggle("zoom"); grabScreen(); }
+    lastTap = Date.now();
+  });
+  $("screenImg").addEventListener("click", tapScreen);
+  $<HTMLInputElement>("ctlTap").addEventListener("change", (e) => setControlTap((e.target as HTMLInputElement).checked));
+  $("ctlTypeForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const t = $<HTMLInputElement>("ctlTypeInput");
+    if (!t.value) return;
+    control("type", { text: t.value });
+    t.value = "";
+    window.setTimeout(grabScreen, 400);
+  });
+  $("ctlLockPc").addEventListener("click", () => { if (confirm("Lock your PC now?")) control("lock_pc"); });
+  $("ctlStopAll").addEventListener("click", () => control("stop_all"));
+  $("ctlLockJarvis").addEventListener("click", () => {
+    if (!confirm("Lock Zuvo? It won't change anything until you unlock it at the PC.")) return;
+    send({ type: "action", name: "lock_jarvis", args: {} });
+  });
+  $("urgentAck").addEventListener("click", ackUrgent);
+  $("urgentScreen").addEventListener("click", () => { setTab("screen"); });
+  $("fullBtn").addEventListener("click", () => {
+    const wrap = $("screenWrap") as HTMLElement & { webkitRequestFullscreen?: () => void };
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined);
+    else if (wrap.requestFullscreen) wrap.requestFullscreen().then(() => (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape").catch(() => undefined)).catch(() => undefined);
+    else wrap.webkitRequestFullscreen?.();
+  });
+  $<HTMLInputElement>("agentShots").addEventListener("change", (e) => send({ type: "prefs", screenshots: (e.target as HTMLInputElement).checked }));
+  $("askScreen").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = $<HTMLInputElement>("askScreenInput");
+    if (!q.value.trim()) return;
+    submitText("Look at my screen. " + q.value.trim());
+    q.value = "";
+    setTab("chat");
+  });
+
+  $("memSearch").addEventListener("input", () => { clearTimeout(memSearchTimer); memSearchTimer = window.setTimeout(loadMemories, 300); });
+  $("memAdd").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const t = $<HTMLTextAreaElement>("memText");
+    if (!t.value.trim()) return;
+    send({ type: "action", name: "memory_add", args: { text: t.value.trim(), kind: $<HTMLSelectElement>("memKind").value } });
+    t.value = "";
+    toast("Remembered.");
+  });
+
+  $("pushBtn").addEventListener("click", () => (S.pushOn ? unsubscribePush() : subscribePush()));
+  $("pushTestBtn").addEventListener("click", () => apiJson("/api/push/test", {}).then((r) => toast(r.ok ? "Sent. Lock your phone to see it." : "Couldn't send.", !r.ok)).catch((e) => toast(e.message, true)));
+  $<HTMLInputElement>("optSpeak").addEventListener("change", (e) => { S.speak = (e.target as HTMLInputElement).checked; store.set("speak", S.speak ? "1" : "0"); unlockAudio(); renderPhone(); });
+  $<HTMLInputElement>("optAutoSend").addEventListener("change", (e) => { S.autoSend = (e.target as HTMLInputElement).checked; store.set("autosend", S.autoSend ? "1" : "0"); });
+  $("devName").addEventListener("change", (e) => {
+    const v = (e.target as HTMLInputElement).value.trim();
+    if (v) apiJson<{ device: { id: string; name: string } }>("/api/rename", { name: v }).then((r) => { S.device = r.device; toast("Renamed."); }).catch((err) => toast(err.message, true));
+  });
+  $("freshBtn").addEventListener("click", () => { send({ type: "new_session" }); S.feed = []; renderFeed(); });
+  $("unpairBtn").addEventListener("click", async () => {
+    if (!confirm("Unpair this phone? You'll need a new code from the PC to use it again.")) return;
+    try { await apiJson("/api/unpair", {}); } catch { /* already gone */ }
+    try { const reg = await navigator.serviceWorker?.ready; (await reg?.pushManager.getSubscription())?.unsubscribe(); } catch { /* none */ }
+    forgetPairing("Unpaired. To pair again, open Settings > Phone on the PC.");
+  });
+  $("installBtn").addEventListener("click", async () => {
+    if (!installEvent) return;
+    await installEvent.prompt();
+    installEvent = null;
+    renderPhone();
+  });
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvent = e as typeof installEvent; renderPhone(); });
+
+  document.addEventListener("visibilitychange", () => {
+    const visible = document.visibilityState === "visible";
+    if (ws && ws.readyState === WebSocket.OPEN) send({ type: "visibility", visible });
+    if (visible) {
+      if (!ws && S.token) { retry = 0; connect(); }
+      else if (ws && ws.readyState === WebSocket.OPEN) send({ type: "snapshot" });
+      if (S.tab === "screen") screenLoop();
+    } else {
+      clearTimeout(screenTimer);
+      if (recording) stopRecording(false);
+    }
+  });
+  window.addEventListener("online", () => { if (!ws && S.token) { retry = 0; connect(); } });
+  navigator.serviceWorker?.addEventListener("message", (e) => {
+    const d = e.data || {};
+    if (d.type === "open" && d.message?.kind === "confirm") setTab("chat");
+    if (d.type === "open" && (d.message?.kind === "question" || d.message?.kind === "done")) setTab("chat");
+    if (d.type === "open" && d.message?.kind === "urgent") renderUrgent();
+  });
+}
+
+function readLaunchParams() {
+  const q = new URLSearchParams(location.search);
+  const shared = [q.get("share_title"), q.get("share_text"), q.get("share_url")].filter(Boolean).join("\n");
+  if (shared) {
+    const t = $<HTMLTextAreaElement>("input");
+    t.value = shared;
+    autoGrow();
+  }
+  const tab = q.get("tab");
+  if (tab && ["chat", "tasks", "screen", "more"].includes(tab)) setTab(tab);
+  if (q.get("talk")) { setMode("talk"); setTab("chat"); }
+  if (q.toString()) history.replaceState(null, "", location.pathname + location.hash);
+}
+
+function startApp() {
+  $("pairView").hidden = true;
+  $("mainView").hidden = false;
+  renderQuick();
+  renderFeed();
+  renderTasks();
+  renderPhone();
+  setMode(S.mode);
+  readLaunchParams();
+  connect();
+}
+
+function boot() {
+  wire();
+  if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js", { scope: "/" }).catch(() => undefined);
+  const hasCode = new URLSearchParams(location.hash.slice(1)).get("pair");
+  if (S.token && !hasCode) {
+    kvSet("token", S.token);
+    startApp();
+  } else {
+    showPair();
+  }
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+else boot();

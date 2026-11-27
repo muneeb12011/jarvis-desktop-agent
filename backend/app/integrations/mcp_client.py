@@ -3,10 +3,10 @@ Minimal Model Context Protocol (MCP) client - stdio and streamable HTTP.
 
 MCP is the open standard most services now ship "AI connectors" for: GitHub,
 Notion, Slack, Google Drive, Spotify, Home Assistant, databases, browsers...
-Point Jarvis at any MCP server in integrations.json and every tool that
-server offers becomes something Jarvis can do.
+Point Zuvo at any MCP server in integrations.json and every tool that
+server offers becomes something Zuvo can do.
 
-Only the parts Jarvis needs are implemented: initialize, tools/list and
+Only the parts Zuvo needs are implemented: initialize, tools/list and
 tools/call. Requests are synchronous (each call blocks its worker thread),
 which matches how the agent runs tools.
 """
@@ -210,7 +210,7 @@ class HttpMCP(_Base):
         resp = self._post({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
         msg: dict | None = None
         if "text/event-stream" in resp.headers.get("Content-Type", ""):
-            for line in resp.iter_lines(decode_unicode=True):
+            for line in (b.decode("utf-8", "replace") for b in resp.iter_lines()):
                 if line and line.startswith("data:"):
                     try:
                         data = json.loads(line[5:].strip())

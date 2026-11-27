@@ -142,7 +142,7 @@ def complete_commitment(id: int) -> ToolResult:  # noqa: A002
 
 @tool(
     "list_people",
-    "List the people and projects Jarvis has profiles for.",
+    "List the people and projects Zuvo has profiles for.",
     {"kind": {"type": "string", "enum": list(people.KINDS)}},
     category="people",
 )

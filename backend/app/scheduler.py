@@ -1,5 +1,5 @@
 """
-Proactive behaviour - things Jarvis does without being asked:
+Proactive behaviour - things Zuvo does without being asked:
 
 - Fires reminders on time (spoken, and the HUD pops up even if hidden).
 - Warns once when the battery is low and not charging.

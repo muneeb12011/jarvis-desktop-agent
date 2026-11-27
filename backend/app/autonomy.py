@@ -1,16 +1,16 @@
 """
 Work-without-asking mode.
 
-Normally Jarvis puts anything that changes your computer to you first. That is right for a stranger's
+Normally Zuvo puts anything that changes your computer to you first. That is right for a stranger's
 request and tiresome for a morning of small jobs. Say "go ahead without asking until I say stop" and
-routine approvals are skipped until you say stop, press the pill in the HUD, or Jarvis restarts.
+routine approvals are skipped until you say stop, press the pill in the HUD, or Zuvo restarts.
 
 Three rules keep this safe:
 
 1. Only YOU can switch it on. The grant is read from your own typed or spoken message in the HUD
    (`parse_command`, called from main.py's websocket handler) or from the HUD toggle. It is not a tool the
    model can call, and web pages, files, background jobs and the inbound API cannot trigger it, so
-   a malicious page can't talk Jarvis into dropping its guard.
+   a malicious page can't talk Zuvo into dropping its guard.
 2. A short list of actions still asks, always. Those approval rules return `HardConfirm` instead of a
    plain string: shutdown/restart, bulk or forced deletion, formatting, registry and system changes,
    downloaded programs, lowering the approval level, approving something inside another AI tool, and any
@@ -163,7 +163,7 @@ _GRANT = [
 # A grant only counts when it OPENS the message ("please, go ahead without asking..."), so a phrase buried in a
 # task ("write an email that says work without asking") or quoted text can never switch anything on.
 _LEAD_IN = (
-    r"(?:please|jarvis|okay|ok|hey|sir|now|so|and|just|from now on|i want you to|i need you to|i'?d like you to|"
+    r"(?:please|zuvo|jarvis|okay|ok|hey|sir|now|so|and|just|from now on|i want you to|i need you to|i'?d like you to|"
     r"you can|you may|you should|can you|could you|would you|will you|go ahead and)"
 )
 _GRANT_RE = re.compile(rf"^\W*(?:{_LEAD_IN}\W*)*(?:{'|'.join(f'(?:{p})' for p in _GRANT)})", re.I)
@@ -223,7 +223,7 @@ def parse_command(text: str) -> Command | None:
 
 
 def acknowledgement(cmd: Command) -> str:
-    """What Jarvis says back when the message was only the command."""
+    """What Zuvo says back when the message was only the command."""
     if cmd.action == "revoke":
         return "Understood. I'll ask before making changes again."
     if cmd.minutes:
@@ -249,10 +249,17 @@ def is_only_command(text: str) -> bool:
 
 _FILLER = frozenset(
     {
-        *("please", "jarvis", "okay", "ok", "sir", "now", "thanks", "thank", "you", "just", "yes", "yeah", "sure"),
+        *("please", "zuvo", "jarvis", "okay", "ok", "sir", "now", "thanks", "thank", "you", "just", "yes", "yeah", "sure"),
         *("and", "so", "can", "could", "would", "will", "i", "want", "need", "to", "the", "a", "an", "it", "that"),
         *("this", "is", "are", "my", "of", "in", "on", "from", "until", "say", "tell", "me", "stop", "work"),
         *("working", "anymore", "any", "more", "longer", "again", "whatever", "everything", "all", "forward"),
         *("onwards", "mode"),
     }
 )
+
+
+def asks_to_grant(text: str) -> bool:
+    """True when these words would switch work-without-asking on. Used by the phone port to REFUSE that (a lost
+    phone must not be able to turn approvals off); it never grants anything itself."""
+    cmd = parse_command(text)
+    return bool(cmd and cmd.action == "grant")

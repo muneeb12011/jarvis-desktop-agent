@@ -1,5 +1,5 @@
 """
-Jarvis doctor: checks the parts that depend on this PC (screen reading, audio
+Zuvo doctor: checks the parts that depend on this PC (screen reading, audio
 devices, speech model, AI key) and prints a plain report.
 
     venv\\Scripts\\python.exe -m app.selftest        (or double-click check-jarvis.cmd)
@@ -85,14 +85,21 @@ def check_brain() -> None:
     _line(ok, "Gemini key", msg)
 
 
-CHECKS = {"screen": check_screen, "whisper": check_whisper, "brain": check_brain, "audio": check_audio}
+def check_security() -> None:
+    from . import security_check
+
+    for ln in security_check.run():
+        _line(ln["ok"], ln["name"], ln["detail"])
+
+
+CHECKS = {"screen": check_screen, "whisper": check_whisper, "brain": check_brain, "audio": check_audio, "security": check_security}
 
 
 def main(argv: list[str]) -> int:
     import faulthandler
 
-    print(f"Jarvis self-test, Python {sys.version.split()[0]}", flush=True)
-    for name in argv or list(CHECKS):
+    print(f"Zuvo self-test, Python {sys.version.split()[0]}", flush=True)
+    for name in [a.lstrip("-") for a in argv] or list(CHECKS):
         fn = CHECKS.get(name)
         if not fn:
             continue

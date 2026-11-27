@@ -4,27 +4,48 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; connect-src http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; img-src 'self' data: blob:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'" />
-  <title>Jarvis</title>
+  <title>Zuvo</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Chakra+Petch:wght@400;500;600&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Fraunces:opsz,wght@9..144,400;9..144,500&family=Noto+Naskh+Arabic:wght@400;500&display=swap" />
   <link rel="stylesheet" href="style.css" />
 </head>
-<body class="layout-panel state-offline">
+<body class="layout-panel state-offline" data-section="work">
   <main id="hud">
     <header id="bar">
       <div id="drag"></div>
+      <span id="brandMark" aria-hidden="true"><svg viewBox="56 96 400 320" aria-hidden="true"><defs>
+  <radialGradient id="jvCore" cx=".36" cy=".32" r=".75"><stop offset="0" stop-color="#f6ffd0"/><stop offset=".45" stop-color="#d4ff3f"/><stop offset="1" stop-color="#7fae12"/></radialGradient>
+  <radialGradient id="jvHalo"><stop offset="0" stop-color="#d4ff3f" stop-opacity=".5"/><stop offset="1" stop-color="#d4ff3f" stop-opacity="0"/></radialGradient>
+</defs>
+<circle cx="256" cy="256" r="150" fill="url(#jvHalo)"/>
+<g transform="translate(256 256) rotate(-24)">
+  <path d="M-178 0 A178 64 0 0 1 178 0" fill="none" stroke="#d4ff3f" stroke-opacity=".55" stroke-width="20" stroke-linecap="round"/>
+</g>
+<circle cx="256" cy="256" r="74" fill="url(#jvCore)"/>
+<g transform="translate(256 256) rotate(-24)">
+  <path d="M178 0 A178 64 0 0 1 -178 0" fill="none" stroke="#07080a" stroke-width="40"/>
+  <path d="M178 0 A178 64 0 0 1 -178 0" fill="none" stroke="#d4ff3f" stroke-width="20" stroke-linecap="round"/>
+  <circle cx="-118" cy="48" r="17" fill="#f6ffd0"/>
+</g>
+</svg></span>
       <span id="stateWord">Offline</span>
       <span id="brainName" title="Active model"></span>
       <button id="autoPill" type="button" class="autoPill" hidden>acting freely</button>
       <div id="barButtons">
-        <button id="wakeBtn" class="icon" title="Wake word: say “Jarvis” any time" aria-pressed="false">
+        <button id="wakeBtn" class="icon" title="Wake word: say “Zuvo” any time" aria-pressed="false">
           <svg viewBox="0 0 24 24"><path d="M12 3v3M12 18v3M4.2 7.5l2.6 1.5M17.2 15l2.6 1.5M4.2 16.5l2.6-1.5M17.2 9l2.6-1.5"/><circle cx="12" cy="12" r="3.2"/></svg>
+        </button>
+        <button id="talkBtn" class="icon" title="Talk: a fast, spoken conversation" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><path d="M5 6h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-7l-4 3.5V16H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/></svg>
         </button>
         <button id="voiceBtn" class="icon" title="Speak replies" aria-pressed="true">
           <svg viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/></svg>
         </button>
         <button id="meetBtn" class="icon" title="Take meeting notes (transcribes your mic and the call audio)" aria-pressed="false">
           <svg viewBox="0 0 24 24"><path d="M4 12h2M8 8v8M12 5v14M16 9v6M20 11v2"/></svg>
+        </button>
+        <button id="expandBtn" class="icon" title="Big screen" aria-label="Big screen" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
         </button>
         <button id="settingsBtn" class="icon" title="Settings" aria-expanded="false">
           <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
@@ -35,6 +56,11 @@
       </div>
     </header>
 
+    <nav id="modeSwitch" aria-label="Who you are working with">
+      <button id="modeWork" type="button" aria-pressed="true"><b>Work</b><span>it works on your PC</span></button>
+      <button id="modeTalk" type="button" aria-pressed="false"><b>Talk</b><span>one on one</span></button>
+    </nav>
+
     <div id="telemetry" aria-label="System status">
       <span id="clock">--:--</span>
       <span id="weather" hidden></span>
@@ -44,9 +70,18 @@
     </div>
 
     <section id="core" aria-live="polite">
-      <canvas id="reactor" width="520" height="520" aria-hidden="true"></canvas>
+      <canvas id="reactor" width="520" height="400" aria-hidden="true"></canvas>
       <p id="caption">Starting up</p>
       <p id="heard"></p>
+    </section>
+
+    <section id="talkPanel" hidden aria-label="Talk, one on one">
+      <div id="talkStage"><canvas id="talkFace" width="400" height="560" role="img" aria-label="Nova"></canvas></div>
+      <p id="talkCaption" dir="auto" aria-live="polite">Say something.</p>
+      <div id="talkControls">
+        <button id="talkStop" type="button">Cut in</button>
+        <button id="talkEnd" type="button">Back to work</button>
+      </div>
     </section>
 
     <div id="meetingBar" hidden aria-live="polite">
@@ -55,6 +90,13 @@
       <span id="meetingClock">00:00</span>
       <button id="meetingStop" title="Stop and write the notes">Stop</button>
       <p id="meetingLast"></p>
+    </div>
+
+    <div id="skRecBar" hidden aria-live="polite">
+      <span class="rec"><i></i>WATCHING</span>
+      <span>Do the task once. Ctrl+Alt+R or Stop when you're done.</span>
+      <span id="skRecTime">0:00</span>
+      <button id="skRecStop" type="button" title="Stop and learn it as a skill">Stop</button>
     </div>
 
     <div id="timers" aria-label="Timers and reminders"></div>
@@ -92,20 +134,28 @@
       </div>
     </section>
 
-    <section id="onboard" hidden aria-label="Set up Jarvis">
-      <ol class="obSteps" aria-hidden="true"><li></li><li></li><li></li><li></li></ol>
+    <section id="onboard" hidden aria-label="Set up Zuvo">
+      <ol class="obSteps" aria-hidden="true"><li></li><li></li><li></li><li></li><li></li></ol>
 
       <div class="obStep" data-step="1">
-        <p class="obKicker">Setup · 1 of 4</p>
-        <h2>Who am I working for?</h2>
+        <p class="obKicker">Setup · 1 of 5</p>
+        <h2>Hi. Who am I working for?</h2>
         <label class="field"><span>Your name</span><input id="obName" type="text" maxlength="40" autocomplete="off" /></label>
         <label class="field"><span>City</span><input id="obCity" type="text" maxlength="60" placeholder="for weather and local time" /></label>
         <p class="obLabel">How should I address you?</p>
-        <div class="segmented" id="obTitle" role="radiogroup" aria-label="How Jarvis addresses you"></div>
+        <div class="segmented" id="obTitle" role="radiogroup" aria-label="How Zuvo addresses you"></div>
+        <label class="field" id="obTitleOtherRow" hidden><span>Call me</span><input id="obTitleOther" type="text" maxlength="30" autocomplete="off" placeholder="e.g. boss, chief, Dr. Khan" /></label>
       </div>
 
       <div class="obStep" data-step="2" hidden>
-        <p class="obKicker">Setup · 2 of 4</p>
+        <p class="obKicker">Setup · 2 of 5</p>
+        <h2>Tell me about your work</h2>
+        <p class="obText">So I use your tools, assume the right project, and write outreach and replies as you. Fill in what you like; you can change it in Settings or just tell me later.</p>
+        <div id="obProfile" class="profileEditor"></div>
+      </div>
+
+      <div class="obStep" data-step="3" hidden>
+        <p class="obKicker">Setup · 3 of 5</p>
         <h2>Give me a brain</h2>
         <p class="obText">I think with Google Gemini. A free key takes about a minute: sign in, press <b>Create API key</b>, copy it here.</p>
         <p class="hint">Rather use Claude, GPT, DeepSeek, Groq or a model on this PC? Press <b>Skip</b> and choose it under Settings, then Brain.</p>
@@ -114,8 +164,8 @@
         <p id="obKeyState" class="obState"></p>
       </div>
 
-      <div class="obStep" data-step="3" hidden>
-        <p class="obKicker">Setup · 3 of 4</p>
+      <div class="obStep" data-step="4" hidden>
+        <p class="obKicker">Setup · 4 of 5</p>
         <h2>Let's hear each other</h2>
         <p class="obText">Press the button and say something like “what's the weather tomorrow”.</p>
         <div class="micCheck"><span>Mic</span><i><s id="obMicLevel"></s></i><em id="obMicState">ready</em></div>
@@ -123,20 +173,20 @@
         <p id="obHeard" class="obState"></p>
         <p class="obLabel">My voice</p>
         <div class="row">
-          <select id="obVoice" aria-label="Jarvis's voice"></select>
+          <select id="obVoice" aria-label="Zuvo's voice"></select>
           <button id="obVoicePreview" class="ghost">Hear it</button>
         </div>
       </div>
 
-      <div class="obStep" data-step="4" hidden>
-        <p class="obKicker">Setup · 4 of 4</p>
+      <div class="obStep" data-step="5" hidden>
+        <p class="obKicker">Setup · 5 of 5</p>
         <h2>What I'm allowed to notice</h2>
         <label class="switch"><input type="checkbox" id="obActivity" checked /><span>Keep a private timeline of the apps I use, so I can answer “what was I doing at 3?”</span></label>
         <label class="switch"><input type="checkbox" id="obHeadsup" /><span>Point out errors in my terminal and editor, finished downloads and frozen apps</span></label>
         <label class="switch"><input type="checkbox" id="obStartup" checked /><span>Start with Windows</span></label>
         <p class="hint">Everything stays on this PC. Change any of it later in Settings.</p>
         <dl class="obKeys">
-          <dt>Ctrl+Alt+J</dt><dd>talk to me (or just say “Jarvis”)</dd>
+          <dt>Ctrl+Alt+J</dt><dd>talk to me (or just say “Zuvo”)</dd>
           <dt>Ctrl+Alt+Space</dt><dd>fix, translate or rewrite selected text in any app</dd>
           <dt>Ctrl+Alt+X</dt><dd>stop whatever I'm doing</dd>
         </dl>
@@ -156,11 +206,12 @@
           <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
+      <div id="settingsBody" class="settingsBody">
 
       <div class="group" id="brainGroup">
         <h3>Brain</h3>
         <p id="brainLive" class="brainLive" aria-live="polite"></p>
-        <p class="hint">Jarvis tries these top to bottom. If one runs out of quota or goes offline, the next takes over mid-conversation.</p>
+        <p class="hint">Zuvo tries these top to bottom. If one runs out of quota or goes offline, the next takes over mid-conversation.</p>
         <ul id="brainList" class="brains"></ul>
         <datalist id="brainOllamaModels"></datalist>
         <div class="brainFoot">
@@ -172,7 +223,7 @@
       <div class="group">
         <h3>Voice</h3>
         <div class="row">
-          <select id="voiceSelect" aria-label="Jarvis's voice"></select>
+          <select id="voiceSelect" aria-label="Zuvo's voice"></select>
           <button id="previewBtn" class="ghost">Hear it</button>
         </div>
         <div class="segmented" id="rateGroup" role="radiogroup" aria-label="Speaking speed"></div>
@@ -180,10 +231,12 @@
 
       <div class="group">
         <h3>Listening</h3>
-        <label class="switch"><input type="checkbox" id="optWake" /><span>Wake on “Jarvis”</span></label>
+        <label class="switch"><input type="checkbox" id="optWake" /><span>Wake on “Zuvo”</span></label>
         <label class="switch"><input type="checkbox" id="optFollow" /><span>Keep listening after a spoken reply</span></label>
-        <label class="switch"><input type="checkbox" id="optBarge" /><span>Let me interrupt while Jarvis talks</span></label>
+        <label class="switch"><input type="checkbox" id="optBarge" /><span>Let me interrupt while Zuvo talks</span></label>
         <div class="micCheck"><span>Mic</span><i><s id="micLevel"></s></i><em id="micState">off</em></div>
+        <label class="field"><span>Words I use</span><input id="optSttWords" type="text" maxlength="400" placeholder="Names and brands, e.g. Muneeb, Shopify, Lahore" /></label>
+        <p class="hint">Helps Zuvo spell names right when you talk, dictate (Ctrl+Alt+D) or give commands. Separate with commas.</p>
       </div>
 
       <div class="group">
@@ -203,21 +256,76 @@
       </div>
 
       <div class="group" id="lessonGroup">
-        <h3>What Jarvis has learned</h3>
+        <h3>What Zuvo has learned</h3>
         <p class="hint">Your standing instructions and corrections, kept so you don't repeat yourself. Remove any you disagree with.</p>
         <ul id="lessonList" class="lessons"></ul>
         <p id="lessonEmpty" class="hint">Nothing yet. Try saying: “From now on put my screenshots in D:\Shots.”</p>
+      </div>
+
+      <div class="group" id="memoryGroup">
+        <h3>What Zuvo remembers</h3>
+        <p class="hint">Facts, preferences, people, projects and past tasks, kept on this PC and used when they matter. Pin what should always count, edit what's wrong, forget anything.</p>
+        <div class="row memSearchRow">
+          <input id="memSearch" class="input" type="text" maxlength="200" placeholder="Search memories" aria-label="Search memories" />
+          <select id="memKind" aria-label="Kind of memory">
+            <option value="">All</option>
+            <option value="fact">Facts</option>
+            <option value="preference">Preferences</option>
+            <option value="person">People</option>
+            <option value="project">Projects</option>
+            <option value="episode">Past tasks</option>
+          </select>
+        </div>
+        <form id="memAddForm" class="row memAdd">
+          <input id="memAddText" class="input" type="text" maxlength="300" placeholder="Tell Zuvo something to remember" aria-label="New memory" />
+          <button type="submit" class="ghost">Add</button>
+        </form>
+        <ul id="memList" class="lessons memories"></ul>
+        <p id="memEmpty" class="hint">Nothing yet. Say “remember that my sister's birthday is 3 March”.</p>
+        <p id="memMeta" class="hint memMeta"></p>
+        <label class="switch"><input type="checkbox" id="memAuto" checked /><span>Learn about me from what I say</span></label>
+        <div class="row"><button id="memForgetAll" type="button" class="ghost danger">Forget everything</button></div>
+      </div>
+
+      <div class="group" id="skillsGroup">
+        <h3>Skills</h3>
+        <p class="hint">Tasks Zuvo learned from you. Show it once, or save a task it just did, and next time it replays the steps in seconds without the AI clicking through them. Nothing typed into a password box is ever recorded.</p>
+        <div class="row skTeach">
+          <input id="skName" class="input" type="text" maxlength="60" placeholder="Name (optional), e.g. weekly report" aria-label="Skill name" />
+          <button id="skRecord" type="button">Show me once</button>
+          <button id="skSaveLast" type="button" class="ghost" disabled>Save last task</button>
+        </div>
+        <p id="skLastTask" class="hint"></p>
+        <ul id="skList" class="lessons skills"></ul>
+        <p id="skEmpty" class="hint">None yet. Say “watch me” and do something once, or ask me to do a task and then say “save that as a skill”.</p>
+      </div>
+
+      <div class="group" id="recallGroup">
+        <h3>Screen recall</h3>
+        <p class="hint">Keeps the text of what was on your screen (never pictures) so you can ask “what was that price I saw this morning?”. Stays on this PC. Password managers, private browser windows, banking and sign-in pages are never read.</p>
+        <label class="switch"><input type="checkbox" id="recallOn" /><span>Remember what's on my screen</span></label>
+        <p id="recallMeta" class="hint"></p>
+        <input id="recallSearch" class="input" type="search" maxlength="200" placeholder="Search what you saw" aria-label="Search screen recall" />
+        <ul id="recallList" class="lessons recallHits"></ul>
+        <label class="field"><span>Never read</span><input id="recallExclude" class="input" type="text" maxlength="600" placeholder="Apps or title words, e.g. WhatsApp, salary" /></label>
+        <div class="row"><button id="recallForget" type="button" class="ghost danger">Forget everything</button></div>
       </div>
 
       <div class="group">
         <h3>About you</h3>
         <label class="field"><span>Call me</span><input id="optTitle" type="text" maxlength="30" /></label>
         <label class="field"><span>Home city</span><input id="optCity" type="text" maxlength="60" /></label>
+        <p class="hint">What I know about you and your work. I use it in every answer, and update it when you tell me something new (“I've switched to Go”).</p>
+        <div id="profileEditor" class="profileEditor"></div>
+        <div class="brainFoot">
+          <p id="profileMsg" class="brainMsg" aria-live="polite"></p>
+          <button id="profileSave" type="button" class="ghost primary" disabled>Save</button>
+        </div>
       </div>
 
       <div class="group">
         <h3>Routines</h3>
-        <ul id="routineList" class="plainList"><li class="empty">None yet. Try “Jarvis, every weekday at 9 brief me”.</li></ul>
+        <ul id="routineList" class="plainList"><li class="empty">None yet. Try “Zuvo, every weekday at 9 brief me”.</li></ul>
       </div>
 
       <div class="group">
@@ -244,6 +352,19 @@
         <p id="headsupMuted" class="hint" hidden></p>
       </div>
 
+      <div class="group" id="phoneGroup">
+        <div class="connHeadRow"><h3>Phone</h3><span id="phoneSummary" class="connSummary"></span></div>
+        <p class="hint">Zuvo on your phone: talk or type to it, watch tasks and agent teams live, approve actions, see this screen, get notifications. Works on Android and iPhone, no app store needed.</p>
+        <div id="phoneBody"><p class="hint">Loading…</p></div>
+      </div>
+
+      <div class="group" id="connGroup">
+        <div class="connHeadRow"><h3>Connections</h3><span id="connSummary" class="connSummary"></span></div>
+        <p class="hint">Connect the apps you work in, so Zuvo uses their real APIs instead of clicking around the screen. Then just ask: “what's unread in my inbox”, “book a call with Sara tomorrow at 3”, “post the release notes in #dev”, “my PRs waiting for review”.</p>
+        <ul id="connList" class="conns"><li class="empty">Loading…</li></ul>
+        <p id="connSafety" class="hint connSafety"></p>
+      </div>
+
       <div class="group">
         <h3>Integrations</h3>
         <ul id="integrationList" class="integrations"><li class="empty">Loading...</li></ul>
@@ -255,11 +376,12 @@
       </div>
 
       <div class="group">
-        <label class="switch"><input type="checkbox" id="optStartup" /><span>Start Jarvis when Windows starts</span></label>
+        <label class="switch"><input type="checkbox" id="optStartup" /><span>Start Zuvo when Windows starts</span></label>
         <button id="newSessionBtn" class="ghost wide">Start a fresh conversation</button>
       </div>
 
       <p class="keys">Ctrl+Alt+J talk &nbsp; Ctrl+Alt+Space act on selected text &nbsp; Ctrl+Alt+X stop &nbsp; Esc cancel &nbsp; ↑ last message</p>
+      </div>
     </section>
 
     <section id="confirm" hidden>
@@ -271,8 +393,16 @@
       <div id="confirmTimer"></div>
     </section>
 
+    <div id="attachStrip" hidden aria-label="Pictures, files and folders attached to your next message"></div>
     <form id="composer" autocomplete="off">
-      <input id="input" type="text" placeholder="Ask, or tell me what to do" aria-label="Message Jarvis" />
+      <input id="attachInput" type="file" multiple hidden />
+      <button id="attachBtn" type="button" class="icon big" title="Attach pictures or files (or paste or drag them in)" aria-label="Attach pictures or files">
+        <svg viewBox="0 0 24 24"><path d="M20 11.5l-7.6 7.6a4.5 4.5 0 0 1-6.4-6.4l8-8a3 3 0 0 1 4.2 4.2l-8 8a1.5 1.5 0 0 1-2.1-2.1l7.3-7.3"/></svg>
+      </button>
+      <button id="attachFolderBtn" type="button" class="icon big" title="Give him a folder or a code project (or drag one in)" aria-label="Attach a folder">
+        <svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+      </button>
+      <input id="input" type="text" placeholder="Ask, or tell me what to do" aria-label="Message Zuvo" />
       <button id="micBtn" type="button" class="icon big" title="Talk (Ctrl+Alt+J)">
         <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
       </button>
@@ -297,6 +427,22 @@
   <script src="brains.js"></script>
   <script src="autonomy-ui.js"></script>
   <script src="lessons-ui.js"></script>
+  <script src="memory-ui.js"></script>
+  <script src="skills-ui.js"></script>
+  <script src="connections-ui.js"></script>
+  <script src="phone-ui.js"></script>
+  <script src="places-ui.js"></script>
+  <script src="security-ui.js"></script>
+  <script src="clicks-ui.js"></script>
+  <script src="profile-ui.js"></script>
+  <script src="attach-ui.js"></script>
+  <script src="stage.js"></script>
+  <script src="talk-avatar.js"></script>
+  <script src="talk-ui.js"></script>
+  <script src="team-ui.js"></script>
+  <script src="proof-ui.js"></script>
+  <script src="trace-ui.js"></script>
+  <script src="dictate-ui.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 """
 Runtime settings you can change from the HUD's settings sheet (or by asking
-Jarvis). Stored in memory.db so they survive restarts; .env stays the place
+Zuvo). Stored in memory.db so they survive restarts; .env stays the place
 for keys and defaults.
 """
 
@@ -37,6 +37,10 @@ _MAP = {
     "user_title": "USER_TITLE",
     "city": "HOME_CITY",
     "user_name": "USER_NAME",
+    "stt_words": "STT_WORDS",
+    "proof_mode": "PROOF_MODE",
+    "bench_nightly": "BENCH_NIGHTLY",
+    "trace_mode": "TRACE_MODE",
 }
 
 
@@ -63,6 +67,10 @@ def current() -> dict:
         "user_title": config.USER_TITLE,
         "city": config.HOME_CITY,
         "user_name": config.USER_NAME,
+        "stt_words": getattr(config, "STT_WORDS", ""),
+        "proof_mode": getattr(config, "PROOF_MODE", "auto"),
+        "bench_nightly": getattr(config, "BENCH_NIGHTLY", "off"),
+        "trace_mode": getattr(config, "TRACE_MODE", "on"),
         "startup": startup_enabled(),
         "voices": VOICES,
         "rates": RATES,
@@ -84,6 +92,14 @@ def update(changes: dict) -> dict:
             continue
         if key == "confirm_level" and value not in CONFIRM_LEVELS:
             continue
+        if key == "trace_mode" and value not in ("on", "off"):
+            continue
+        if key == "proof_mode" and value not in ("off", "auto", "always"):
+            continue
+        if key == "bench_nightly" and value != "off" and not __import__("re").fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+            continue
+        if key == "stt_words":
+            value = value[:400]
         setattr(config, _MAP[key], value)
         stored[key] = value
     memory.kv_set("settings", json.dumps(stored))

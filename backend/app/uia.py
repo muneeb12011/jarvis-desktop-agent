@@ -1,12 +1,12 @@
 """
 Windows UI Automation: asks the foreground app for its real buttons, fields,
-links and menu items with exact rectangles. Jarvis numbers them on the
+links and menu items with exact rectangles. Zuvo numbers them on the
 screenshot ("set-of-marks") so the model says "click [7]" instead of guessing
 pixel coordinates from an image - the single biggest reliability upgrade
 over v2's pure-vision clicking.
 
 Optional: if pywinauto isn't installed (or the app exposes no accessibility
-tree, like some games), Jarvis falls back to plain vision coordinates.
+tree, like some games), Zuvo falls back to plain vision coordinates.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ class Element:
     name: str
     control_type: str
     rect: tuple[int, int, int, int]  # left, top, right, bottom in screen pixels
+    aid: str = ""  # the app's own AutomationId, when it sets one (stable across runs and window sizes)
 
     @property
     def center(self) -> tuple[int, int]:
@@ -57,11 +58,39 @@ def foreground_title() -> str:
         return ""
     import ctypes
 
+    from . import winapi
+
+    win = winapi.work_window()
+    if win is not None:
+        return win.title
     hwnd = ctypes.windll.user32.GetForegroundWindow()
     length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
     return buf.value
+
+
+def _window_rect(hwnd) -> tuple[int, int, int, int] | None:
+    """The window's visible area on screen (clipped to the virtual desktop), or None if unknown."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        r = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        u = ctypes.windll.user32
+        vx, vy = u.GetSystemMetrics(76), u.GetSystemMetrics(77)  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+        vw, vh = u.GetSystemMetrics(78), u.GetSystemMetrics(79)  # SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+        rect = (max(r.left, vx), max(r.top, vy), min(r.right, vx + vw), min(r.bottom, vy + vh))
+        return rect if rect[2] > rect[0] and rect[3] > rect[1] else None
+    except Exception:
+        return None
+
+
+def _overlaps(a: tuple[int, int, int, int], b: tuple[int, int, int, int], min_px: int = 4) -> bool:
+    """True when rectangle a shows at least a few pixels inside b."""
+    return min(a[2], b[2]) - max(a[0], b[0]) >= min_px and min(a[3], b[3]) - max(a[1], b[1]) >= min_px
 
 
 def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> list[Element]:
@@ -75,9 +104,13 @@ def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> li
         logger.warning("pywinauto unavailable; numbered controls disabled", exc_info=True)
         return []
 
-    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    from . import winapi
+
+    win = winapi.work_window()  # never number the HUD's own buttons when the person just typed into it
+    hwnd = win.hwnd if win else ctypes.windll.user32.GetForegroundWindow()
     if not hwnd:
         return []
+    view = _window_rect(hwnd)
     deadline = time.monotonic() + time_budget
     out: list[Element] = []
     seen: set[tuple[int, int, int, int]] = set()
@@ -96,16 +129,74 @@ def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> li
                 rect = (r.left, r.top, r.right, r.bottom)
                 if r.right - r.left < 4 or r.bottom - r.top < 4 or rect in seen:
                     continue
+                if view and not _overlaps(rect, view):
+                    # Off-screen (a long web page's feed below the fold, hidden menus). Without this they used up
+                    # the control budget and the posts actually on screen got no numbers.
+                    continue
                 if not info.visible or not info.enabled:
                     continue
                 name = (info.name or "").strip().replace("\n", " ")
                 if not name and ctype not in ("Edit", "Document", "ComboBox"):
                     continue
                 seen.add(rect)
-                out.append(Element(len(out) + 1, name[:60], ctype, rect))
+                try:
+                    aid = str(info.automation_id or "")[:80]
+                except Exception:
+                    aid = ""
+                out.append(Element(len(out) + 1, name[:60], ctype, rect, aid))
             except Exception:
                 continue
     except Exception:
         # Logged loudly: without UI Automation, clicks fall back to pixel guesses.
         logger.warning("UI Automation walk failed", exc_info=True)
     return out
+
+
+def element_at(x: int, y: int) -> Element | None:
+    """The control under a screen point (what a click there would hit), or None. Used to remember WHAT was
+    clicked, not where, so a recorded or replayed click still finds 'Export' after the window moved."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        from pywinauto.uia_element_info import UIAElementInfo
+
+        info = UIAElementInfo.from_point(int(x), int(y))
+        r = info.rectangle
+        name = (info.name or "").strip().replace("\n", " ")
+        try:
+            aid = str(info.automation_id or "")[:80]
+        except Exception:
+            aid = ""
+        return Element(0, name[:60], info.control_type or "", (r.left, r.top, r.right, r.bottom), aid)
+    except Exception:
+        logger.debug("element_at(%s, %s) failed", x, y, exc_info=True)
+        return None
+
+
+def focused_value() -> str | None:
+    """The text in the focused field (UI Automation Value pattern), or None when the app doesn't expose it.
+    Data entry uses it to check that what was typed is really what the field now holds."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        from pywinauto.uia_defines import IUIA, get_elem_interface
+
+        el = IUIA().get_focused_element()
+        if el is None or el.CurrentIsPassword:
+            return None
+        return str(get_elem_interface(el, "Value").CurrentValue or "")
+    except Exception:
+        return None
+
+
+def focused_is_password() -> bool:
+    """True when the keyboard focus is a password box. Recording never keeps what is typed there."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        from pywinauto.uia_defines import IUIA
+
+        el = IUIA().get_focused_element()
+        return bool(el and el.CurrentIsPassword)
+    except Exception:
+        return False

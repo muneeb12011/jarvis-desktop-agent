@@ -1,0 +1,325 @@
+/**
+ * Settings > Phone: the Zuvo phone app.
+ *
+ * Switch the phone port on, show a QR code to pair a phone, list paired phones (remove any of them), and set up
+ * a secure address with Tailscale so the phone works away from home and can install the app, use the mic and
+ * get notifications. The backend owns everything (backend/app/mobile.py, /api/mobile on port 8000, PC token).
+ *
+ * Like connections-ui.ts it is a plain script: no import/export, every top-level name starts with `phone`, and it
+ * only uses renderer.ts's `cfg` and `bridge` inside functions. It refreshes itself whenever Settings opens.
+ */
+
+interface PhoneDevice { id: string; name: string; created: number; last_seen: number; last_ip: string; push: boolean; online: boolean }
+interface PhoneStatus {
+  enabled: boolean;
+  forced: boolean;
+  running: boolean;
+  error: string;
+  port: number;
+  bind: string;
+  screen: boolean;
+  push: boolean;
+  devices: PhoneDevice[];
+  addresses: { secure: string; lan: string[]; tailscale_ip: string[]; tailscale: { installed?: boolean; running?: boolean; dns?: string; serving?: boolean } };
+  pairing: { expires?: number; short?: string; paired?: PhoneDevice } | null;
+}
+interface PhonePair { url: string; base: string; choices: string[]; short: string; expires: number; qr: string; secure: boolean }
+
+let phoneState: PhoneStatus | null = null;
+let phonePairing: PhonePair | null = null;
+let phonePoll = 0;
+let phoneTick = 0;
+let phoneNote: { ok: boolean; text: string } | null = null;
+let phoneBusy = false;
+let phoneConfirmRemove = "";
+
+function phoneEl<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = ""): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+function phoneBtn(label: string, cls: string, onClick: () => void, disabled = false): HTMLButtonElement {
+  const b = phoneEl("button", cls, label);
+  b.type = "button";
+  b.disabled = disabled;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function phoneApi<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(cfg.backend + "/api/mobile" + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json", "X-Jarvis-Token": cfg.token },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { detail?: string }).detail || `Error ${res.status}`);
+  return data as T;
+}
+
+async function phoneRefresh() {
+  try {
+    phoneState = await phoneApi<PhoneStatus>("");
+    if (phonePairing && phoneState.pairing?.paired) {
+      phoneNote = { ok: true, text: `Paired: ${phoneState.pairing.paired.name}. It's ready to use.` };
+      phoneStopPairing(false);
+    } else if (phonePairing && !phoneState.pairing) {
+      phoneStopPairing(false); // expired or closed after wrong codes
+    }
+  } catch (e) {
+    phoneState = null;
+    phoneNote = { ok: false, text: "Couldn't reach the backend: " + (e as Error).message };
+  }
+  renderPhoneSettings();
+}
+
+async function phoneToggle(on: boolean) {
+  phoneBusy = true;
+  renderPhoneSettings();
+  try {
+    phoneState = await phoneApi<PhoneStatus>("/enable", { on });
+    phoneNote = on && phoneState.error ? { ok: false, text: phoneState.error } : null;
+    if (!on) phoneStopPairing(false);
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  phoneBusy = false;
+  renderPhoneSettings();
+}
+
+async function phoneScreen(on: boolean) {
+  try {
+    phoneState = await phoneApi<PhoneStatus>("/enable", { on: phoneState?.enabled ?? true, screen: on });
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  renderPhoneSettings();
+}
+
+async function phoneStartPairing(base = "") {
+  phoneBusy = true;
+  phoneNote = null;
+  renderPhoneSettings();
+  try {
+    phonePairing = await phoneApi<PhonePair>("/pair", { base });
+    clearInterval(phonePoll);
+    clearInterval(phoneTick);
+    phonePoll = window.setInterval(phoneRefresh, 2000);
+    phoneTick = window.setInterval(() => {
+      const left = document.getElementById("phoneCountdown");
+      if (!phonePairing) return;
+      const s = Math.max(0, Math.round(phonePairing.expires - Date.now() / 1000));
+      if (left) left.textContent = s ? `Expires in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "Expired";
+      if (!s) phoneStopPairing(true);
+    }, 1000);
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  phoneBusy = false;
+  await phoneRefresh();
+}
+
+function phoneStopPairing(tellBackend: boolean) {
+  clearInterval(phonePoll);
+  clearInterval(phoneTick);
+  phonePairing = null;
+  if (tellBackend) phoneApi("/pair/cancel", {}).catch(() => undefined);
+  renderPhoneSettings();
+}
+
+async function phoneRemove(id: string) {
+  if (phoneConfirmRemove !== id) {
+    phoneConfirmRemove = id;
+    renderPhoneSettings();
+    return;
+  }
+  phoneConfirmRemove = "";
+  try {
+    await phoneApi(`/devices/${encodeURIComponent(id)}/revoke`, {});
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  await phoneRefresh();
+}
+
+async function phoneTest(id: string) {
+  try {
+    const r = await phoneApi<{ ok: boolean }>(`/devices/${encodeURIComponent(id)}/test`, {});
+    phoneNote = r.ok ? { ok: true, text: "Sent a test notification." } : { ok: false, text: "That phone hasn't turned notifications on." };
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  renderPhoneSettings();
+}
+
+async function phoneTailscale() {
+  phoneBusy = true;
+  phoneNote = { ok: true, text: "Setting up the secure address with Tailscale…" };
+  renderPhoneSettings();
+  try {
+    const r = await phoneApi<{ ok: boolean; message: string; status: PhoneStatus }>("/tailscale", {});
+    phoneState = r.status;
+    phoneNote = { ok: r.ok, text: r.message };
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  phoneBusy = false;
+  renderPhoneSettings();
+}
+
+function phoneAgo(ts: number): string {
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 90) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+
+function renderPhoneSettings() {
+  const box = document.getElementById("phoneBody");
+  if (!box) return;
+  const st = phoneState;
+  const nodes: HTMLElement[] = [];
+  const summary = document.getElementById("phoneSummary");
+  if (summary) summary.textContent = st?.running ? `On · ${st.devices.length} paired` : st ? "Off" : "";
+
+  if (!st) {
+    nodes.push(phoneEl("p", "hint", "Loading…"));
+  } else {
+    // on/off
+    const sw = phoneEl("label", "switch");
+    const cb = phoneEl("input");
+    cb.type = "checkbox";
+    cb.id = "phoneEnable";
+    cb.checked = st.enabled;
+    cb.disabled = phoneBusy || st.forced;
+    cb.addEventListener("change", () => phoneToggle(cb.checked));
+    sw.appendChild(cb);
+    sw.appendChild(phoneEl("span", "", "Let my phone connect to Zuvo"));
+    nodes.push(sw);
+    if (st.forced) nodes.push(phoneEl("p", "hint", "Set by JARVIS_MOBILE in the .env file."));
+
+    if (st.enabled) {
+      const sw2 = phoneEl("label", "switch");
+      const cb2 = phoneEl("input");
+      cb2.type = "checkbox";
+      cb2.id = "phoneScreen";
+      cb2.checked = st.screen;
+      cb2.addEventListener("change", () => phoneScreen(cb2.checked));
+      sw2.appendChild(cb2);
+      sw2.appendChild(phoneEl("span", "", "Let paired phones see this screen"));
+      nodes.push(sw2);
+    }
+
+    if (st.enabled && !st.running && st.error) nodes.push(phoneEl("p", "connNote bad", st.error));
+
+    if (st.running) {
+      // where the phone can reach this PC
+      const where = phoneEl("div", "phoneWhere");
+      const a = st.addresses;
+      if (a.secure) {
+        const row = phoneEl("p", "hint");
+        row.appendChild(phoneEl("b", "", "Anywhere (secure): "));
+        row.appendChild(phoneEl("code", "", a.secure));
+        where.appendChild(row);
+      }
+      if (a.lan.length) {
+        const row = phoneEl("p", "hint");
+        row.appendChild(phoneEl("b", "", "Same Wi-Fi: "));
+        row.appendChild(phoneEl("code", "", a.lan.join("  ")));
+        where.appendChild(row);
+      }
+      if (!a.secure) {
+        const ts = a.tailscale || {};
+        const p = phoneEl("p", "hint");
+        if (ts.installed && ts.dns) {
+          p.textContent = "Use your phone away from home, and unlock voice, install and notifications: give it a private HTTPS address on your Tailscale network.";
+          where.appendChild(p);
+          where.appendChild(phoneBtn("Turn on secure address (Tailscale)", "ghost wide", phoneTailscale, phoneBusy));
+        } else {
+          p.textContent = "Want it away from home too, with voice and notifications? Install Tailscale (free) on this PC and your phone and sign in to both; then come back here.";
+          where.appendChild(p);
+          where.appendChild(phoneBtn("Get Tailscale", "ghost", () => bridge.openExternal("https://tailscale.com/download")));
+        }
+      }
+      nodes.push(where);
+
+      // pairing
+      if (phonePairing) {
+        const pair = phoneEl("div", "phonePair");
+        const qr = phoneEl("div", "phoneQr");
+        qr.innerHTML = phonePairing.qr; // an SVG made by our own backend from the pairing link
+        pair.appendChild(qr);
+        const info = phoneEl("div", "phonePairInfo");
+        info.appendChild(phoneEl("p", "", "Scan this with your phone's camera."));
+        const code = phoneEl("p", "hint");
+        code.appendChild(document.createTextNode("Or open "));
+        code.appendChild(phoneEl("code", "", phonePairing.base));
+        code.appendChild(document.createTextNode(" on the phone and enter "));
+        code.appendChild(phoneEl("b", "phoneShort", phonePairing.short));
+        info.appendChild(code);
+        if (phonePairing.choices.length > 1) {
+          const sel = phoneEl("select", "phoneBase");
+          sel.setAttribute("aria-label", "Address in the QR code");
+          for (const c of phonePairing.choices) {
+            const o = phoneEl("option", "", c.startsWith("https://") ? `${c} (anywhere)` : `${c} (Wi-Fi)`);
+            o.value = c;
+            sel.appendChild(o);
+          }
+          sel.value = phonePairing.base;
+          sel.addEventListener("change", () => phoneStartPairing(sel.value));
+          info.appendChild(sel);
+        }
+        if (!phonePairing.secure) info.appendChild(phoneEl("p", "hint", "Wi-Fi address: chat, approvals and the screen work; voice and notifications need the secure address."));
+        info.appendChild(phoneEl("p", "hint", ""));
+        (info.lastChild as HTMLElement).id = "phoneCountdown";
+        info.appendChild(phoneBtn("Cancel", "ghost", () => phoneStopPairing(true)));
+        pair.appendChild(info);
+        nodes.push(pair);
+      } else {
+        nodes.push(phoneBtn(st.devices.length ? "Pair another phone" : "Pair a phone", "btn wide", () => phoneStartPairing(), phoneBusy));
+      }
+
+      // paired phones
+      if (st.devices.length) {
+        const list = phoneEl("ul", "phoneDevices");
+        for (const d of st.devices) {
+          const li = phoneEl("li", "phoneDevice");
+          li.dataset.id = d.id;
+          const dot = phoneEl("span", "phoneDot" + (d.online ? " on" : ""));
+          dot.title = d.online ? "Open now" : "Not open";
+          li.appendChild(dot);
+          const text = phoneEl("div", "phoneDevText");
+          text.appendChild(phoneEl("div", "phoneDevName", d.name));
+          text.appendChild(phoneEl("div", "hint", `${d.online ? "Connected" : "Last seen " + phoneAgo(d.last_seen)}${d.push ? " · notifications on" : ""}`));
+          li.appendChild(text);
+          if (d.push) li.appendChild(phoneBtn("Test", "ghost small", () => phoneTest(d.id)));
+          li.appendChild(phoneBtn(phoneConfirmRemove === d.id ? "Really remove?" : "Remove", "ghost small danger", () => phoneRemove(d.id)));
+          list.appendChild(li);
+        }
+        nodes.push(list);
+      }
+    }
+  }
+  if (phoneNote) nodes.push(phoneEl("p", "connNote " + (phoneNote.ok ? "good" : "bad"), phoneNote.text));
+  nodes.push(
+    phoneEl(
+      "p",
+      "hint",
+      "Each phone gets its own key and can only chat, approve, manage tasks and memories and view the screen. Settings, keys and work-without-asking stay on this PC."
+    )
+  );
+  box.replaceChildren(...nodes);
+}
+
+// Refresh whenever Settings opens.
+(function phoneWatchSettings() {
+  const settings = document.getElementById("settings");
+  if (!settings) return;
+  new MutationObserver(() => {
+    if (!settings.hidden) phoneRefresh();
+    else if (phonePairing) phoneStopPairing(true);
+  }).observe(settings, { attributes: true, attributeFilter: ["hidden"] });
+})();

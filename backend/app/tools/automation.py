@@ -376,7 +376,7 @@ def delete_workspace(name: str) -> str:
 
 @tool(
     "undo_last",
-    "Undo the most recent change(s) Jarvis made: file writes, settings, reminders, notes, routines, "
+    "Undo the most recent change(s) Zuvo made: file writes, settings, reminders, notes, routines, "
     "workspaces, window layouts, clipboard, volume, remembered facts. Use for 'undo that', 'put it back'.",
     {"count": {"type": "integer", "description": "How many changes to undo (default 1)"}},
     category="undo",
@@ -387,7 +387,7 @@ def undo_last(count: int = 1) -> str:
 
 @tool(
     "undo_last_request",
-    "Undo everything Jarvis changed while handling one request (the latest by default). "
+    "Undo everything Zuvo changed while handling one request (the latest by default). "
     "Use for 'undo all of that', 'revert what you just did'.",
     category="undo",
 )
@@ -395,7 +395,7 @@ def undo_last_request() -> str:
     return " ".join(undo.undo_run())
 
 
-@tool("undo_history", "List recent changes Jarvis made and whether each can be undone.", category="undo")
+@tool("undo_history", "List recent changes Zuvo made and whether each can be undone.", category="undo")
 def undo_history() -> str:
     items = undo.recent(15)
     return "\n".join(undo.describe(e) for e in items) or "No changes recorded yet."

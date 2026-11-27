@@ -65,7 +65,7 @@ def read_window_text(title: str = "", max_chars: int = 4000) -> ToolResult:
             return ToolResult(f"No open window with '{title}' in its title.", ok=False)
         win = matches[0]
     else:
-        win = winapi.foreground()
+        win = winapi.work_window()  # the browser behind the HUD, not the HUD the person just typed into
         if not win:
             return ToolResult("No window in front.", ok=False)
     text = headsup.read_window_text(win.hwnd, budget=2.5, max_chars=max(500, min(int(max_chars), 20000)))

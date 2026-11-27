@@ -114,7 +114,10 @@ def test_stop_repairs_dangling_tool_calls():
             events,
         )
         await a.submit("close x")
-        await asyncio.sleep(0.05)
+        for _ in range(200):  # wait until it is really mid tool call (a fixed sleep was flaky on a slow start)
+            if any(e["type"] == "confirm_request" for e in events):
+                break
+            await asyncio.sleep(0.01)
         await a.stop()
         await a.task
         a._repair_history()
@@ -122,3 +125,20 @@ def test_stop_repairs_dangling_tool_calls():
         return ids
 
     assert "c1" in asyncio.run(go())
+
+
+def test_stop_before_the_run_starts_still_stops():
+    """A Stop that arrives before the new task's first line used to be wiped by the run resetting its flag."""
+    events = []
+
+    async def go():
+        a = make_agent([AssistantTurn("", [ToolCall("c1", "remember", {"fact": "x"})], provider="fake")] * 3, events)
+        await a.submit("do it")
+        await a.stop()  # no await in between: the task has not run a single line yet
+        await a.task
+        return a
+
+    asyncio.run(go())
+    replies = [e for e in events if e["type"] == "reply"]
+    assert replies and replies[-1]["status"] == "stopped"
+    assert not any(e["type"] == "tool_call" for e in events)

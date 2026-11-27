@@ -1,5 +1,5 @@
 """
-FastAPI server - Jarvis's nervous system.
+FastAPI server - Zuvo's nervous system.
 
     WS   /ws/agent?token=...   live channel to the HUD
     POST /stt                   WAV audio in -> {"text": ...}
@@ -25,36 +25,59 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-from .platform_utils import enable_dpi_awareness
+from .platform_utils import enable_dpi_awareness, lower_priority
 
 enable_dpi_awareness()  # before anything touches the screen
+lower_priority()  # Zuvo never makes the PC feel slower
 
-from . import (  # noqa: E402
+from . import (  # noqa: E402  # noqa: E402  # noqa: E402  (tool policy / lockdown, tamper-evident action log)
     activity,
+    audio_front,  # noqa: E402  (optional Rust noise removal + own-voice gate)
+    audit,
     autonomy,
+    cliphistory,
     config,
+    connectors,
+    dictate,
     headsup,
     inbox,
     integrations,
     jobs,
+    latency,
     learning,
     meeting,
+    memories,
     memory,
+    mobile,  # noqa: E402  (phone companion: its own port, its own tokens)
     onboarding,
+    perf,
+    policy,
     routines,
     scheduler,
+    screenmem,
+    selfmodel,
     settings,
+    skills,
+    talk,
+    tasks,
+    team,
     textactions,
+    user_profile,
     voice,
 )
+from . import bench as bench_mod  # noqa: E402  (the nightly benchmark, Receipts > Speed)
+from . import wakeword  # noqa: E402  ("Zuvo" spelled one way whatever speech-to-text wrote)
+from . import trace_detect, trace_export, tracing  # noqa: E402  (request traces, the Trace view, alerts)
 from .agent import Agent  # noqa: E402
 from .logging_config import configure_logging  # noqa: E402
+from .recorder import RECORDER  # noqa: E402
 from .schemas import (  # noqa: E402
     ActionMessage,
     CancelReminderMessage,
@@ -67,9 +90,11 @@ from .schemas import (  # noqa: E402
     SettingsMessage,
     StartMessage,
     StopMessage,
+    TalkMessage,
+    TalkStopMessage,
     parse_client_message,
 )
-from .security import AUTH_TOKEN, RateLimiter, is_token_valid  # noqa: E402
+from .security import AUTH_TOKEN, LocalOnlyMiddleware, RateLimiter, is_token_valid  # noqa: E402
 
 configure_logging()
 logger = logging.getLogger("jarvis")
@@ -83,22 +108,36 @@ class Hub:
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
 
+    SEND_TIMEOUT = 10.0  # a HUD that stops reading (frozen, asleep) must not stall the agent behind it
+
     async def broadcast(self, payload: dict) -> None:
         data = json.dumps(payload, default=str)
-        for ws in list(self.clients):
-            try:
-                await ws.send_text(data)
-            except Exception:
+        clients = list(self.clients)
+        if not clients:
+            return
+        results = await asyncio.gather(*(self._send_raw(ws, data) for ws in clients))
+        for ws, ok in zip(clients, results, strict=True):
+            if not ok:
                 self.clients.discard(ws)
 
     async def send(self, ws: WebSocket, payload: dict) -> None:
-        with contextlib.suppress(Exception):
-            await ws.send_text(json.dumps(payload, default=str))
+        if not await self._send_raw(ws, json.dumps(payload, default=str)):
+            self.clients.discard(ws)
+
+    async def _send_raw(self, ws: WebSocket, data: str) -> bool:
+        try:
+            await asyncio.wait_for(ws.send_text(data), timeout=self.SEND_TIMEOUT)
+            return True
+        except Exception:
+            return False
 
 
 hub = Hub()
+talk_session = talk.TalkSession()
+talk_task: asyncio.Task | None = None
 agent: Agent | None = None
 job_manager: jobs.JobManager | None = None
+team_manager: team.TeamManager | None = None
 engine: routines.Engine | None = None
 
 
@@ -106,6 +145,28 @@ def _job_finished(job: jobs.Job) -> None:
     """Feed finished jobs into the main conversation so follow-up questions work."""
     if agent is not None:
         agent.pending_notes.append(f"[Background job '{job.title}' {job.status}. Result: {job.result[:3000]}]")
+
+
+def _team_finished(t: team.Team) -> None:
+    """Feed a finished team's combined answer into the main conversation so follow-ups work."""
+    if agent is not None:
+        agent.pending_notes.append(f"[Team '{t.title}' {t.status}. Combined result: {t.result[:3000]}]")
+
+
+async def _hook_start_team(ui: dict) -> str | None:
+    assert team_manager is not None
+    t = await team_manager.start(str(ui.get("goal", "")), str(ui.get("title", "")), ui.get("parts"), source="you")
+    split = f" with {len(t.parts)} agents" if t.parts else "; it is planning how to split the work"
+    return (
+        f"Team id {t.id} started{split}. The agents work at the same time and the user is told when they finish; "
+        "don't do the same work yourself. Tell the user in one short sentence."
+    )
+
+
+async def _hook_cancel_team(ui: dict) -> str | None:
+    assert team_manager is not None
+    ok = await team_manager.cancel(str(ui.get("id", "")))
+    return "Cancelled the team." if ok else "No running team with that id."
 
 
 async def _hook_start_job(ui: dict) -> str | None:
@@ -162,6 +223,69 @@ def _headsup_payload() -> dict:
     return {"type": "headsup_state", "enabled": headsup.enabled(), "muted": sorted(headsup.muted())}
 
 
+def _skills_payload() -> dict:
+    lt = skills.last_task()
+    return {
+        "type": "skills",
+        "items": skills.public_list(),
+        "recording": RECORDER.status(),
+        "last_task": lt.get("goal", "")[:120] if lt else "",
+    }
+
+
+def _recall_payload() -> dict:
+    return {"type": "screen_recall", **screenmem.stats()}
+
+
+async def _hook_skills_changed(_ui: dict) -> str | None:
+    await hub.broadcast(await asyncio.to_thread(_skills_payload))
+    return None
+
+
+async def _hook_save_last_skill(ui: dict) -> str | None:
+    """'Save that as a skill': one model call names it and finds its parameters (skills.save_last_task)."""
+    assert agent is not None
+    try:
+        s = await asyncio.to_thread(
+            skills.save_last_task, agent.brain, str(ui.get("name", ""))[:60], str(ui.get("description", ""))[:300]
+        )
+    except skills.SkillError as e:
+        return str(e)
+    await hub.broadcast(await asyncio.to_thread(_skills_payload))
+    needs = f" It asks for: {', '.join(skills.params_in(s))}." if s.params else ""
+    return f"Saved as the skill '{s.name}' ({len(s.steps)} steps).{needs} Say 'run {s.name}' any time."
+
+
+async def _finish_recording(events: list[dict], name: str, goal: str, reason: str) -> None:
+    """Show me once ended: learn the skill and say what was learned."""
+    assert agent is not None
+    await hub.broadcast(_skills_payload())
+    try:
+        s = await asyncio.to_thread(skills.save_demo, agent.brain, events, name, goal)
+    except skills.SkillError as e:
+        await hub.broadcast({"type": "reply", "text": str(e), "speak": True, "status": "error"})
+        return
+    except Exception:
+        logger.exception("learning a recorded skill failed")
+        await hub.broadcast({"type": "notice", "level": "warn", "text": "I couldn't learn that recording."})
+        return
+    await hub.broadcast(await asyncio.to_thread(_skills_payload))
+    needs = f" Next time tell me the {', '.join(skills.params_in(s))}." if s.params else ""
+    await hub.broadcast(
+        {
+            "type": "reply",
+            "text": f"Got it. I learned '{s.name}' ({len(s.steps)} steps).{needs} Say 'run {s.name}' and I'll do it.",
+            "speak": True,
+            "status": "completed",
+        }
+    )
+
+
+async def _hook_recording_changed(_ui: dict) -> str | None:
+    await hub.broadcast(_skills_payload())
+    return None
+
+
 async def _hook_headsup_changed(_ui: dict) -> str | None:
     await hub.broadcast(_headsup_payload())
     return None
@@ -172,7 +296,7 @@ async def _emit_headsup(s: headsup.Suggestion) -> None:
 
 
 def _jarvis_busy() -> bool:
-    """While Jarvis drives the screen itself, errors it causes are its own business."""
+    """While Zuvo drives the screen itself, errors it causes are its own business."""
     return agent is not None and agent.busy
 
 
@@ -227,58 +351,169 @@ def _workspaces_payload() -> dict:
 
 
 @asynccontextmanager
+async def _bench_done() -> None:
+    summary = await asyncio.to_thread(bench_mod.summary)
+    await hub.broadcast({"type": "bench", "summary": summary})
+    last = (summary.get("runs") or [{}])[-1]
+    if last:
+        await hub.broadcast({"type": "notice", "level": "info", "text": f"Benchmark done: {last.get('passed')}/{last.get('total')} tasks passed, {last.get('median_s')}s median."})
+
+
+async def _proof_upkeep() -> None:
+    """Old proof cards and leftover rehearsal folders go after a while (applied work stays in the undo journal)."""
+    from . import proofs, sandbox
+
+    while True:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(proofs.prune)
+            await asyncio.to_thread(sandbox.prune, proofs.KEEP_DAYS)
+        await asyncio.sleep(6 * 3600)
+
+
 async def lifespan(_app: FastAPI):
     global agent
     if not AUTH_TOKEN:
-        logger.warning("JARVIS_AUTH_TOKEN is not set - auth is DISABLED. Run `python generate_token.py`.")
+        logger.warning(
+            "AUTH IS OFF (JARVIS_ALLOW_NO_AUTH=1): any program on this PC can drive Zuvo. Remove that line to fix."
+        )
     settings.load()
     agent = Agent(hub.broadcast)
+    selfmodel.bind(agent)
     global job_manager, engine
     job_manager = jobs.JobManager(hub.broadcast, agent.brain, on_finished=_job_finished)
     jobs.MANAGER = job_manager
+    global team_manager
+    team_manager = team.TeamManager(hub.broadcast, agent.brain, on_finished=_team_finished)
+    team.MANAGER = team_manager
     agent.hooks.update(
         {
             "start_job": _hook_start_job,
             "cancel_job": _hook_cancel_job,
             "pause_job": _hook_pause_job,
             "resume_job": _hook_resume_job,
+            "start_team": _hook_start_team,
+            "cancel_team": _hook_cancel_team,
             "run_routine": _hook_run_routine,
             "routines_changed": _hook_routines_changed,
+            "skills_changed": _hook_skills_changed,
+            "save_last_skill": _hook_save_last_skill,
+            "recording_changed": _hook_recording_changed,
             "headsup_changed": _hook_headsup_changed,
             "meeting_stop": _hook_meeting_stop,
         }
     )
     engine = routines.Engine(_fire_routine)
     loop = asyncio.get_running_loop()
-    meeting.COPILOT = meeting.Copilot(lambda ev: loop.call_soon_threadsafe(asyncio.create_task, hub.broadcast(ev)))
+    tasks.install_loop_guard(loop)
+    meeting.COPILOT = meeting.Copilot(lambda ev: loop.call_soon_threadsafe(tasks.spawn, hub.broadcast(ev)))
     meeting.COPILOT.on_finished = lambda m: asyncio.run_coroutine_threadsafe(_finish_meeting(m), loop)
+    RECORDER.on_stop = lambda ev, name, goal, why: asyncio.run_coroutine_threadsafe(
+        _finish_recording(ev, name, goal, why), loop
+    )
+    screenmem.READER.busy = _jarvis_busy  # while Zuvo drives the screen, what it shows is Zuvo's work
     headsup.WATCHER = headsup.Watcher(_emit_headsup, busy=_jarvis_busy, explain=headsup.make_explainer(agent.brain))
+    try:  # click self-calibration (calibrate.py): a background thread that waits 45 s; never blocks start-up
+        from . import calibrate
+
+        from .agent import UI_POOL as _ui_pool
+
+        calibrate.start(busy=lambda: "working on a request" if _jarvis_busy() else "", executor=_ui_pool)
+    except Exception:
+        logger.warning("click calibration couldn't start", exc_info=True)
     logger.info(
-        "Jarvis online. Brains: %s | tools: %d | STT: %s | TTS: %s",
+        "Zuvo online. Brains: %s | tools: %d | STT: %s | TTS: %s",
         ", ".join(f"{p['name']}({p['model']})" for p in agent.brain.status() if p["configured"]),
         len(agent.tools),
         voice.stt_engine_name(),
         config.TTS_VOICE if config.TTS_ENABLED else "off",
     )
-    voice.preload()
+    with contextlib.suppress(Exception):
+        voice.preload()
+    _install_trace_alerts(loop)
+    # Open the trace store (recovery of interrupted steps + retention) off the event loop: never delays startup.
+    loop.run_in_executor(None, tracing.store)
     from . import undo
 
     asyncio.get_running_loop().run_in_executor(None, undo.prune)
-    sched = asyncio.create_task(scheduler.run_scheduler(hub.broadcast, lambda: bool(hub.clients)))
-    asyncio.create_task(_load_integrations())
+    asyncio.get_running_loop().run_in_executor(None, _prune_audit_log)
+    # Each long-running loop is supervised: if one crashes it is logged and started again, instead of
+    # (say) reminders silently never firing again for the rest of the session.
+    sched = tasks.supervise("reminders", lambda: scheduler.run_scheduler(hub.broadcast, lambda: bool(hub.clients)))
+    tasks.spawn(_load_integrations(), name="integrations")
+    watcher = headsup.WATCHER
     background = [
-        asyncio.create_task(inbox.run_inbox(agent, hub.broadcast)),
-        asyncio.create_task(engine.run()),
-        asyncio.create_task(activity.run_tracker()),
-        asyncio.create_task(headsup.WATCHER.run()),
+        tasks.supervise("file inbox", lambda: inbox.run_inbox(agent, hub.broadcast)),
+        tasks.supervise("routines", engine.run),
+        tasks.supervise("activity tracker", activity.run_tracker),
+        tasks.supervise("heads-up", watcher.run),
+        tasks.supervise("clipboard history", cliphistory.run_watcher),
+        tasks.supervise("memory upkeep", memories.run_upkeep),
+        tasks.supervise("screen recall", screenmem.run_reader),
+        tasks.supervise("nightly benchmark", lambda: bench_mod.nightly_loop(_bench_done)),
+        tasks.supervise("proof upkeep", _proof_upkeep),
     ]
+    try:
+        await mobile.startup()  # the phone port, if you switched it on in Settings > Phone
+    except Exception:
+        # The phone is an extra: a broken phone setup must not stop the PC's Zuvo from starting.
+        logger.exception("Phone app failed to start; the PC HUD works without it")
     yield
+    if _trace_alert_listener[0]:
+        trace_detect.remove_listener(_trace_alert_listener[0])
+    with contextlib.suppress(Exception):
+        st = tracing.store()
+        if st is not None:
+            await asyncio.to_thread(st.close)
+    await mobile.shutdown()
     for t in background:
         t.cancel()
+    if team_manager:
+        with contextlib.suppress(Exception):
+            await team_manager.cancel_all()
     sched.cancel()
     integrations.shutdown()
     if meeting.COPILOT and meeting.COPILOT.recording:
         meeting.COPILOT.stop()
+    if RECORDER.active:
+        RECORDER.on_stop = None
+        RECORDER.stop("Zuvo is shutting down")
+
+
+_trace_alert_listener: list = [None]
+
+
+def _install_trace_alerts(loop: asyncio.AbstractEventLoop) -> None:
+    """Detector alerts (trace_detect.py) reach the HUD from whatever thread raised them."""
+
+    def listener(alert: dict) -> None:
+        payload = {"type": "trace_alert", "alert": alert}
+        notice = {"type": "notice", "level": "warn" if alert.get("severity") == "warn" else "info", "text": alert.get("title", "")}
+
+        def send() -> None:
+            tasks.spawn(hub.broadcast(payload), name="trace-alert")
+            if alert.get("severity") == "warn":
+                tasks.spawn(hub.broadcast(notice), name="trace-alert-notice")
+
+        try:
+            loop.call_soon_threadsafe(send)
+        except RuntimeError:  # the loop is closing
+            pass
+
+    if _trace_alert_listener[0]:
+        trace_detect.remove_listener(_trace_alert_listener[0])
+    _trace_alert_listener[0] = listener
+    trace_detect.add_listener(listener)
+
+
+def _prune_audit_log() -> None:
+    from . import db
+
+    try:
+        removed = db.prune()
+        if removed:
+            logger.info("Audit log: removed %d old entries", removed)
+    except Exception:
+        logger.debug("audit log prune failed", exc_info=True)
 
 
 async def _load_integrations() -> None:
@@ -292,7 +527,8 @@ async def _load_integrations() -> None:
     await hub.broadcast({"type": "integrations", "items": status})
 
 
-app = FastAPI(title="Jarvis", lifespan=lifespan)
+app = FastAPI(title="Zuvo", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+_api_limiter = RateLimiter(capacity=6, refill_seconds=10.0)  # /api/command: scripts and shortcuts, not floods
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost", "http://127.0.0.1", "null"],
@@ -306,6 +542,37 @@ def _check_http_token(token: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
+# Outermost layer: wrong Host (DNS rebinding), website Origins on the WebSocket and oversized bodies are refused
+# before any route runs. Added last so it wraps CORS too.
+app.add_middleware(LocalOnlyMiddleware)
+app.include_router(mobile.admin_router)
+
+
+@app.get("/api/save-places")
+async def save_places_list(x_jarvis_token: str | None = Header(default=None)) -> dict:
+    """Settings > Save locations: where each kind of file Zuvo makes goes."""
+    if not is_token_valid(x_jarvis_token):
+        raise HTTPException(status_code=401, detail="Invalid token")
+    from . import save_places
+
+    return {"places": await asyncio.to_thread(save_places.listing)}
+
+
+@app.post("/api/save-places")
+async def save_places_set(request: Request, x_jarvis_token: str | None = Header(default=None)) -> dict:
+    """{"id": "downloads", "path": "D:/Inbox"}; an empty path puts it back to the default."""
+    if not is_token_valid(x_jarvis_token):
+        raise HTTPException(status_code=401, detail="Invalid token")
+    from . import save_places
+
+    body = await request.json()
+    try:
+        await asyncio.to_thread(save_places.set_place, str(body.get("id", "")), str(body.get("path", ""))[:1024])
+    except save_places.PlaceError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"places": await asyncio.to_thread(save_places.listing)}  # /api/mobile: Settings > Phone (PC token, localhost only)
+
+
 @app.websocket("/ws/agent")
 async def agent_ws(websocket: WebSocket, token: str = ""):
     if not is_token_valid(token):
@@ -317,40 +584,60 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
     assert agent is not None
     limiter = RateLimiter(capacity=20, refill_seconds=5.0)
 
-    greeting = await asyncio.to_thread(scheduler.build_greeting)
+    # One broken part (a corrupt settings row, a missing optional package) must never stop the HUD connecting,
+    # or the HUD just shows "offline" forever. Each part of the hello falls back on its own and is logged.
+    try:
+        greeting = await asyncio.to_thread(scheduler.build_greeting)
+    except Exception:
+        logger.exception("Greeting failed")
+        greeting = ""
     await hub.send(
         websocket,
         {
             "type": "hello",
             "greeting": greeting,
-            "busy": agent.busy,
-            "brains": agent.brain.status(),
-            "stt": voice.stt_engine_name(),
+            "busy": _safe(lambda: agent.busy, None, "busy"),
+            "brains": _safe(lambda: agent.brain.status(), None, "brains"),
+            "stt": _safe(lambda: voice.stt_engine_name(), None, "stt"),
+            "language": config.LANGUAGE,
             "tts": config.TTS_VOICE if config.TTS_ENABLED else None,
             "tools": len(agent.tools),
             "user": config.USER_NAME,
-            "settings": settings.current(),
-            "integrations": integrations.current_status(),
-            "activity": activity.enabled(),
-            "headsup": headsup.enabled(),
-            "setup": onboarding.state(),
-            "brain_setup": onboarding.providers_state(),
-            "autonomy": autonomy.status(),
-            "lessons": learning.public_list(),
-            "meeting": (
-                {"title": meeting.COPILOT.meeting.title, "started": meeting.COPILOT.meeting.started}
+            "name": config.ASSISTANT_NAME,
+            "ui": config.UI_STYLE,
+            "wake_aliases": _safe(wakeword.aliases, config.WAKE_ALIASES, "wake aliases"),
+            "settings": _safe(lambda: settings.current(), None, "settings"),
+            "integrations": _safe(lambda: integrations.current_status(), None, "integrations"),
+            "connections": _safe(lambda: connectors.public_list(), None, "connections"),
+            "activity": _safe(lambda: activity.enabled(), None, "activity"),
+            "headsup": _safe(lambda: headsup.enabled(), None, "headsup"),
+            "setup": _safe(lambda: onboarding.state(), None, "setup"),
+            "profile": _safe(lambda: user_profile.public(), None, "profile"),
+            "brain_setup": _safe(lambda: onboarding.providers_state(), None, "brain_setup"),
+            "autonomy": _safe(lambda: autonomy.status(), None, "autonomy"),
+            "lessons": _safe(lambda: learning.public_list(), None, "lessons"),
+            "memories": _safe(lambda: memories.public_state(), None, "memories"),
+            "skills": _safe(lambda: _skills_payload(), None, "skills"),
+            "screen_recall": _safe(lambda: screenmem.stats(), None, "screen_recall"),
+            "meeting": _safe(
+                lambda: {"title": meeting.COPILOT.meeting.title, "started": meeting.COPILOT.meeting.started}
                 if meeting.COPILOT and meeting.COPILOT.meeting
-                else None
+                else None,
+                None,
+                "meeting",
             ),
         },
     )
-    await hub.send(websocket, scheduler.reminders_payload())
-    await hub.send(websocket, _routines_payload())
-    await hub.send(websocket, _workspaces_payload())
-    await hub.send(websocket, _headsup_payload())
+    for part in (scheduler.reminders_payload, _routines_payload, _workspaces_payload, _headsup_payload):
+        payload = _safe(part, None, part.__name__)
+        if payload:
+            await hub.send(websocket, payload)
     if job_manager:
-        for j in job_manager.list()[:6]:
+        for j in _safe(job_manager.list, [], "jobs")[:6]:
             await hub.send(websocket, {"type": "job", "job": j})
+    if team_manager:
+        for t in _safe(team_manager.list, [], "teams")[:4]:
+            await hub.send(websocket, {"type": "team", "team": t})
 
     try:
         while True:
@@ -365,51 +652,116 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
                 await hub.send(websocket, {"type": "rejected", "reason": detail})
                 continue
 
-            if isinstance(msg, ChatMessage):
-                await _handle_user_text(websocket, msg.text, msg.voice)
-            elif isinstance(msg, StartMessage):
-                await _handle_user_text(websocket, msg.goal, False)
-            elif isinstance(msg, StopMessage):
-                await agent.stop()
-            elif isinstance(msg, ConfirmMessage):
-                agent.resolve_confirm(msg.id, msg.approved)
-                if job_manager:
-                    job_manager.resolve_confirm(msg.id, msg.approved)
-            elif isinstance(msg, ActionMessage):
-                asyncio.create_task(_hud_action(websocket, msg.name, msg.args))
-            elif isinstance(msg, SettingsMessage):
-                cur = await asyncio.to_thread(settings.update, msg.changes)
-                await hub.broadcast({"type": "settings", "settings": cur})
-            elif isinstance(msg, CancelReminderMessage):
-                memory.cancel_reminder(msg.id)
-                await hub.broadcast(scheduler.reminders_payload())
-            elif isinstance(msg, ReloadIntegrationsMessage):
-                await hub.send(websocket, {"type": "notice", "level": "info", "text": "Reloading integrations..."})
-                await _load_integrations()
-            elif isinstance(msg, NewSessionMessage):
-                await agent.stop(silent=True)
-                agent.clear_session()
-                await hub.send(websocket, {"type": "notice", "level": "info", "text": "Fresh conversation."})
-            elif isinstance(msg, PingMessage):
-                await hub.send(websocket, {"type": "pong", "busy": agent.busy})
+            try:
+                await _dispatch(websocket, msg)
+            except WebSocketDisconnect:
+                raise
+            except Exception as e:
+                # A bug in one handler (a settings write, a reload) used to drop the whole connection; now it is
+                # logged, the HUD gets one plain line, and the socket stays up for the next message.
+                logger.exception("HUD message %s failed", type(msg).__name__)
+                with contextlib.suppress(Exception):
+                    await hub.send(websocket, {"type": "notice", "level": "warn", "text": f"That didn't work: {type(e).__name__}: {str(e)[:160]}"})
     except WebSocketDisconnect:
         logger.info("HUD disconnected.")
     finally:
         hub.clients.discard(websocket)
 
 
+def _safe(fn, default, what: str = ""):
+    try:
+        return fn()
+    except Exception:
+        logger.exception("HUD hello: %s failed", what or getattr(fn, "__name__", "part"))
+        return default
+
+
+async def _dispatch(websocket: WebSocket, msg) -> None:
+    """One HUD message, already validated by schemas.parse_client_message."""
+    assert agent is not None
+    if isinstance(msg, ChatMessage):
+        await _handle_user_text(websocket, msg.text, msg.voice, msg.images, msg.files, allow_paths=True, trace_id=msg.trace_id)
+    elif isinstance(msg, StartMessage):
+        await _handle_user_text(websocket, msg.goal, False)
+    elif isinstance(msg, StopMessage):
+        _talk_queue[0] = None  # "stop" also drops a task waiting its turn
+        await agent.stop()
+        await _talk_stop(websocket)
+    elif isinstance(msg, TalkMessage):
+        await _talk_start(websocket, msg.text)
+    elif isinstance(msg, TalkStopMessage):
+        await _talk_stop(websocket)
+    elif isinstance(msg, ConfirmMessage):
+        agent.resolve_confirm(msg.id, msg.approved)
+        if job_manager:
+            job_manager.resolve_confirm(msg.id, msg.approved)
+        if team_manager:
+            team_manager.resolve_confirm(msg.id, msg.approved)
+    elif isinstance(msg, ActionMessage):
+        tasks.spawn(_hud_action(websocket, msg.name, msg.args), name=f"hud:{msg.name}")
+    elif isinstance(msg, SettingsMessage):
+        cur = await asyncio.to_thread(settings.update, msg.changes)
+        await hub.broadcast({"type": "settings", "settings": cur})
+    elif isinstance(msg, CancelReminderMessage):
+        memory.cancel_reminder(msg.id)
+        await hub.broadcast(scheduler.reminders_payload())
+    elif isinstance(msg, ReloadIntegrationsMessage):
+        await hub.send(websocket, {"type": "notice", "level": "info", "text": "Reloading integrations..."})
+        await _load_integrations()
+    elif isinstance(msg, NewSessionMessage):
+        await agent.stop(silent=True)
+        agent.clear_session()
+        talk_session.clear()
+        await hub.send(websocket, {"type": "notice", "level": "info", "text": "Fresh conversation."})
+    elif isinstance(msg, PingMessage):
+        await hub.send(websocket, {"type": "pong", "busy": agent.busy})
+
+
 @app.post("/stt")
-async def stt(request: Request, x_jarvis_token: str | None = Header(default=None)):
+async def stt(request: Request, mode: str = "", x_jarvis_token: str | None = Header(default=None)):
     _check_http_token(x_jarvis_token)
     audio = await request.body()
     if len(audio) > 15 * 1024 * 1024:
         raise HTTPException(413, "Audio too large")
-    try:
-        text = await asyncio.to_thread(voice.transcribe, audio)
-    except Exception as e:
-        logger.warning("STT failed: %s", e)
-        raise HTTPException(503, str(e)) from e
-    return {"text": text}
+    latency.mark("stt_start")
+    purpose = mode if mode in ("talk", "dictate", "command", "barge", "wake") else "listen"
+    # A spoken request's trace starts here; the HUD gets the trace_id back, and a voice chat that follows joins it.
+    # Background listening (wake word, barge-in) is traced lazily: kept only if it turns into a request or fails.
+    lazy = purpose in ("listen", "barge", "wake")
+    with tracing.span(
+        "speech to text", "stt", source="talk" if mode == "talk" else "voice", lazy=lazy, purpose=purpose, audio_bytes=len(audio)
+    ) as sp:
+        try:
+            # Talk, dictation and a command you pressed the mic for use the most accurate engine available (hosted
+            # Whisper when a Groq key is set). Wake-word listening and barge-in stay on this PC, so background speech
+            # is never uploaded. JARVIS_COMMAND_STT=local keeps commands local too.
+            if mode == "command" and (config._get("JARVIS_COMMAND_STT", "auto") or "auto").strip().lower() == "local":
+                mode = ""
+            # Native audio front end (optional Rust module): removes noise and drops clips that hold only other,
+            # more distant voices, so they never reach speech-to-text. Without the module the clip passes unchanged.
+            audio, heard = await asyncio.to_thread(tracing.bind(audio_front.clean), audio, mode)
+            if not heard:
+                latency.mark("stt_done")
+                sp.set(heard=False)
+                return {"text": "", "trace_id": sp.trace_id}
+            if mode in ("talk", "dictate", "command"):
+                text = await asyncio.to_thread(tracing.bind(voice.transcribe_for), audio, mode)
+            else:
+                text = await asyncio.to_thread(tracing.bind(voice.transcribe), audio)
+            if purpose != "dictate":  # "Zoovo, open Chrome" -> "Zuvo, open Chrome" (wakeword.py); dictation untouched
+                fixed = wakeword.canonical(text)
+                if fixed != text:
+                    sp.set(name_fixed=True)
+                text = fixed
+            latency.mark("stt_done")
+            sp.set(heard=True, chars=len(text or ""), engine=voice.stt_engine_name())
+        except Exception as e:
+            logger.warning("STT failed: %s", e)
+            sp.fail(type(e).__name__, e)
+            raise HTTPException(503, str(e)) from e
+    if text and purpose in ("command", "talk", "listen"):
+        tracing.stt_done(sp.trace_id)
+    return {"text": text, "trace_id": sp.trace_id}
 
 
 @app.post("/tts")
@@ -420,11 +772,19 @@ async def tts(request: Request, x_jarvis_token: str | None = Header(default=None
     body = await request.json()
     text = str(body.get("text", ""))[:2000]
     preview_voice = body.get("voice") if body.get("voice") in {v["id"] for v in settings.VOICES} else None
-    try:
-        audio = await asyncio.wait_for(voice.synthesize(text, preview_voice, body.get("rate")), timeout=20)
-    except Exception as e:
-        logger.info("TTS unavailable (%s) - HUD will use the system voice.", e)
-        raise HTTPException(503, "TTS unavailable") from e
+    latency.mark("tts_start")
+    # Speech for a reply joins that reply's trace (the HUD sends the trace_id it got in the reply event).
+    tid = tracing.valid_trace_id(body.get("trace_id")) or (None if preview_voice else tracing.reply_trace())
+    with tracing.span("text to speech", "tts", trace_id=tid, chars=len(text), preview=bool(preview_voice)) as sp:
+        try:
+            audio = await asyncio.wait_for(voice.synthesize(text, preview_voice, body.get("rate")), timeout=20)
+            latency.mark("tts_first")
+            latency.mark("tts_done")
+            sp.set(audio_bytes=len(audio or b""))
+        except Exception as e:
+            logger.info("TTS unavailable (%s) - HUD will use the system voice.", e)
+            sp.fail(type(e).__name__, e)
+            raise HTTPException(503, "TTS unavailable") from e
     return Response(content=audio, media_type="audio/mpeg")
 
 
@@ -441,13 +801,142 @@ def status_endpoint(x_jarvis_token: str | None = Header(default=None)):
     }
 
 
-async def _handle_user_text(ws: WebSocket, text: str, voice: bool) -> None:
+@app.get("/perf")
+def perf_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    """The last requests broken down by model calls, tools and self-check."""
+    _check_http_token(x_jarvis_token)
+    return {"runs": perf.recent()}
+
+
+@app.get("/latency")
+def latency_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    """The last spoken turns, stage by stage, so slow voice can be measured instead of guessed at."""
+    _check_http_token(x_jarvis_token)
+    return {"turns": latency.recent()}
+
+
+@app.get("/api/traces")
+def traces_endpoint(failures: bool = False, limit: int = 50, x_jarvis_token: str | None = Header(default=None)):
+    """Recent request traces (newest first). ?failures=true keeps only the ones where something failed."""
+    _check_http_token(x_jarvis_token)
+    return trace_export.list_traces(limit, failures)
+
+
+@app.get("/api/traces/metrics")
+def trace_metrics_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"metrics": tracing.metrics(), "alerts": trace_detect.recent()}
+
+
+@app.get("/api/traces/{trace_id}")
+def trace_endpoint(trace_id: str, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    got = trace_export.get_trace(trace_id)
+    if got is None:
+        raise HTTPException(404, "No such trace")
+    return got
+
+
+@app.get("/api/traces/{trace_id}/export")
+def trace_export_endpoint(trace_id: str, x_jarvis_token: str | None = Header(default=None)):
+    """One trace as the JSON bundle (the same content as the HUD's Export button writes to a file)."""
+    _check_http_token(x_jarvis_token)
+    b = trace_export.bundle(trace_id)
+    if b is None:
+        raise HTTPException(404, "No such trace")
+    return b
+
+
+async def _talk_start(ws: WebSocket, text: str) -> None:
+    """Talk mode: answer out loud, fast. A new message while Zuvo is speaking cuts the old reply off."""
+    global talk_task
+    assert agent is not None
+    await _talk_stop(ws, quiet=True)
+
+    async def emit(payload: dict) -> None:
+        await hub.send(ws, payload)
+
+    wants_undo = talk.is_undo(text)
+    if wants_undo:
+        # "Undo" on its own means the last change on the computer, not a chat reply like "Opened."
+        text = "Undo the last thing you just did on my computer."
+
+    talk_trace = tracing.adopt_stt()
+
+    async def run() -> None:
+        assert agent is not None
+        with tracing.span("talk turn", "request", trace_id=talk_trace, source="talk", title=text) as sp:
+            task = await talk.run_turn(agent.brain, talk_session, text, emit)
+            sp.set(handed_to_agent=bool(task))
+            await _talk_after(task)
+
+    async def _talk_after(task) -> None:
+        assert agent is not None
+        if wants_undo:
+            task = "Undo the last change you made on the computer (use undo_last_request), then say what you undid."
+        if task:
+            # The model decided this needs the computer. It runs as a normal agent run, with the normal
+            # approval rules. It is deliberately not routed through _handle_user_text: the words came
+            # from the model, not from the person, so they can never switch on work-without-asking.
+            if agent.busy and not wants_undo:
+                # Something is already running (say, commenting on posts). Talking, or a voice in the room, must
+                # not cancel it: the new task waits its turn. Saying "stop" still stops it at once.
+                _talk_queue[0] = task
+                await hub.send(ws, {"type": "notice", "level": "info", "text": "I'll do that when the current task is done."})
+                if _talk_queue[1] is None or _talk_queue[1].done():
+                    _talk_queue[1] = tasks.spawn(_talk_run_queued(), name="talk-queued")
+                return
+            await agent.submit(task, voice=True)
+
+    talk_task = tasks.spawn(run(), name="talk")
+
+
+_talk_queue: list = [None, None]  # [the latest task asked for while busy, the waiter]
+
+
+async def _talk_run_queued() -> None:
+    """Start the task asked for in Talk once the running one has finished. Only the latest one is kept."""
+    assert agent is not None
+    while agent.busy:
+        await asyncio.sleep(0.5)
+    task, _talk_queue[0] = _talk_queue[0], None
+    if task:
+        await agent.submit(task, voice=True)
+
+
+async def _talk_stop(ws: WebSocket, quiet: bool = False) -> None:
+    global talk_task
+    if talk_task is not None and not talk_task.done():
+        talk_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await talk_task
+        if not quiet:
+            await hub.send(ws, {"type": "talk_state", "state": "idle"})
+    talk_task = None
+
+
+async def _handle_user_text(
+    ws: WebSocket,
+    text: str,
+    voice: bool,
+    images: list[str] | None = None,
+    files: list[str] | None = None,
+    allow_paths: bool = False,
+    trace_id: str | None = None,
+) -> None:
     """Something the person typed or said at the HUD.
 
     This is the ONLY place their own words can switch work-without-asking mode on or off. The inbound
     API, the file inbox, background jobs and anything a web page says never pass through here.
     """
     assert agent is not None
+    latency.mark("text_in")
+    from . import speechcheck
+
+    if voice and speechcheck.looks_like_noise(text):
+        # Background noise heard as letters ("PYM JBZ"). Acting on it would stop the task that's running.
+        await hub.send(ws, {"type": "notice", "level": "info", "text": f"Didn't catch that (heard \u201c{text}\u201d)."})
+        return
     cmd = autonomy.parse_command(text)
     if cmd:
         if cmd.action == "grant":
@@ -459,7 +948,12 @@ async def _handle_user_text(ws: WebSocket, text: str, voice: bool) -> None:
             await hub.send(ws, {"type": "reply", "text": autonomy.acknowledgement(cmd), "speak": voice, "status": "ok"})
             return
     await _learn_from(text)
-    await agent.submit(text, voice=voice)
+    tid = tracing.claim_stt(trace_id) or (tracing.adopt_stt() if voice else None)
+    joined = {"trace_id": tid} if tid else {}  # only when there is one: keeps submit()'s old call shape otherwise
+    if files:
+        await agent.submit(text, voice=voice, images=images, files=files, allow_paths=allow_paths, **joined)
+    else:
+        await agent.submit(text, voice=voice, images=images, **joined)
 
 
 async def _learn_from(text: str) -> None:
@@ -470,9 +964,55 @@ async def _learn_from(text: str) -> None:
             await hub.broadcast({"type": "lessons", "items": learning.public_list()})
         elif learning.looks_like_correction(text) and agent.last_reply:
             previous = next((h["text"] for h in reversed(agent.history) if h["role"] == "user"), "")
-            asyncio.create_task(_distill_correction(previous, agent.last_reply, text))
+            tasks.spawn(_distill_correction(previous, agent.last_reply, text), name="learn")
     except Exception:
         logger.debug("learning from a message failed", exc_info=True)
+    tasks.spawn(_remember_from(text), name="remember")
+
+
+_last_extract = 0.0
+EXTRACT_EVERY = 20.0  # seconds between model calls that pull memories out of what you said
+
+
+async def _remember_from(text: str) -> None:
+    """Long-term memory from what the person said (HUD messages only, never tool output or web pages):
+    clear statements ("my sister's name is Sara", "remember that...") are kept straight away; other messages
+    that sound like they're about you are given to the model, at most every EXTRACT_EVERY seconds, in the
+    background, so the reply is never slower for it."""
+    global _last_extract
+    assert agent is not None
+    try:
+        if not memories.auto_enabled():
+            return
+        saved = await asyncio.to_thread(memories.capture, text)
+        if saved is not None and saved.action != "refused":
+            await _broadcast_memories()
+            return
+        now = time.monotonic()
+        if memories.worth_extracting(text) and now - _last_extract >= EXTRACT_EVERY:
+            _last_extract = now
+            found = await asyncio.to_thread(memories.extract, agent.brain, text, agent.last_reply or "")
+            if found:
+                await _broadcast_memories()
+    except Exception:
+        logger.debug("remembering from a message failed", exc_info=True)
+
+
+async def _broadcast_memories(ws: WebSocket | None = None, query: str = "", kind: str = "") -> None:
+    if query or kind:
+        state = await asyncio.to_thread(memories.list_all, query, kind)
+        state.update({"embedder": memories.embedder_name(), "auto": memories.auto_enabled()})
+    else:
+        state = await asyncio.to_thread(memories.public_state)
+    payload = {"type": "memories", **state}
+    if ws is not None:
+        await hub.send(ws, payload)
+    else:
+        await hub.broadcast(payload)
+
+
+def _int_arg(raw) -> int | None:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
 
 
 async def _distill_correction(previous: str, reply: str, correction: str) -> None:
@@ -483,18 +1023,147 @@ async def _distill_correction(previous: str, reply: str, correction: str) -> Non
         await hub.broadcast({"type": "lessons", "items": learning.public_list()})
 
 
+async def _trace_action(ws, name: str, args: dict) -> None:
+    """The Trace view (trace-ui.ts): list requests, open one step by step, export one, see and clear alerts."""
+    if name == "trace_list":
+        before = args.get("before")
+        got = await asyncio.to_thread(
+            trace_export.list_traces,
+            _int_arg(args.get("limit")) or 50,
+            args.get("failures_only") is True,
+            float(before) if isinstance(before, int | float) and not isinstance(before, bool) else None,
+        )
+        await hub.send(ws, {"type": "traces", **got, "failures_only": args.get("failures_only") is True, "metrics": tracing.metrics()})
+    elif name == "trace_get":
+        got = await asyncio.to_thread(trace_export.get_trace, str(args.get("trace_id", ""))[:40])
+        if got is None:
+            await hub.send(ws, {"type": "notice", "level": "info", "text": "That trace isn't saved any more."})
+        else:
+            await hub.send(ws, {"type": "trace", **got})
+    elif name == "trace_export":
+        if hasattr(ws, "device_id"):
+            raise PermissionError("Export traces at the PC.")
+        res = await asyncio.to_thread(trace_export.export, str(args.get("trace_id", ""))[:40])
+        await hub.send(ws, {"type": "trace_exported", **res})
+        text = f"Saved the trace to {res['path']}" if res.get("ok") else res.get("error", "Couldn't export it.")
+        await hub.send(ws, {"type": "notice", "level": "info" if res.get("ok") else "warn", "text": text})
+    elif name in ("trace_alerts", "trace_alerts_ack"):
+        if name == "trace_alerts_ack":
+            st = tracing.store()
+            if st is not None:
+                await asyncio.to_thread(st.ack_alerts)
+        await hub.send(ws, {"type": "trace_alerts", "items": await asyncio.to_thread(trace_export.alerts, 30)})
+
+
+async def _proof_action(ws, name: str, args: dict) -> None:
+    """Proof cards (proofs.py): list them, open one with every diff and picture, approve or reject one."""
+    from . import proofs, proofwork
+    from .agent import IO_POOL
+
+    if name == "proof_list":
+        items = await asyncio.to_thread(proofs.recent, 20)
+        await hub.send(ws, {"type": "proofs", "items": [proofs.public(p) for p in items], "mode": proofwork.mode()})
+        return
+    pid = str(args.get("id", ""))[:60]
+    if name == "proof_get":
+        p = proofs.get(pid)
+        if p:
+            await hub.send(ws, {"type": "proof", "proof": proofs.public(p, full=True), "full": True})
+        return
+    who = f"phone {getattr(ws, 'name', '')}".strip() if hasattr(ws, "device_id") else "HUD"
+    approved = args.get("approved") is True
+    p = await asyncio.get_running_loop().run_in_executor(IO_POOL, proofs.decide, pid, approved, who)
+    await hub.broadcast({"type": "proof", "proof": proofs.public(p)})
+    note = proofwork.after_decision(p)
+    if note and agent is not None:
+        agent.pending_notes.append(note)
+    text = {
+        "committed": "Applied. The real files now match the proof (say 'undo that' to reverse it).",
+        "rejected": "Rejected. Nothing was changed.",
+        "failed": f"Couldn't apply it: {(p.get('result') or {}).get('error', 'unknown problem')}",
+    }.get(str(p.get("status")), "")
+    if text:
+        await hub.broadcast({"type": "notice", "level": "warn" if p.get("status") == "failed" else "info", "text": text})
+
+
 async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
     """Buttons and toggles in the HUD that act directly, without a model call."""
     from .agent import IO_POOL, UI_POOL
 
     loop = asyncio.get_running_loop()
     try:
-        if name == "cancel_job" and job_manager:
+        if name == "pc_control":
+            from . import remote_control
+
+            act = str(args.get("action", ""))
+            sub = args.get("args") if isinstance(args.get("args"), dict) else {}
+            refusal = remote_control.check(act, sub)
+            if act == "stop_all" and not refusal:
+                if agent:
+                    await agent.stop()
+                if team_manager:
+                    await team_manager.cancel_all()
+                for j in (job_manager.active() if job_manager and hasattr(job_manager, "active") else []):
+                    await job_manager.cancel(j.id)
+                text = "Stopped everything."
+            elif refusal:
+                text = refusal
+            else:
+                who = getattr(ws, "name", "") or "HUD"
+                text = await loop.run_in_executor(UI_POOL, remote_control.run, act, sub, f"phone {who}" if hasattr(ws, "device_id") else "HUD")
+            await hub.send(ws, {"type": "notice", "level": "warn" if refusal else "info", "text": text, "control": act})
+        elif name == "lock_jarvis":
+            who = f"phone {getattr(ws, 'name', '')}".strip() if hasattr(ws, "device_id") else "HUD"
+            st = policy.set_locked(True, by=who)
+            await hub.broadcast({"type": "security", "policy": st})
+            await hub.broadcast({"type": "notice", "level": "warn", "text": f"Zuvo is locked ({who}). Unlock it at the PC in Settings > Security."})
+        elif name == "security_unlock":
+            if hasattr(ws, "device_id"):  # belt and braces: phones can lock, only the PC can unlock
+                raise PermissionError("Unlock Zuvo at the PC.")
+            st = policy.set_locked(False, by="HUD")
+            await hub.broadcast({"type": "security", "policy": st})
+        elif name == "security_status":
+            await hub.send(ws, {"type": "security", "policy": policy.status(), "log": audit.verify()})
+        elif name in ("proof_list", "proof_get", "proof_decide"):
+            await _proof_action(ws, name, args)
+        elif name in ("trace_list", "trace_get", "trace_export", "trace_alerts", "trace_alerts_ack"):
+            await _trace_action(ws, name, args)
+        elif name in ("compiled_list", "compiled_toggle"):
+            from . import compiler
+
+            if name == "compiled_toggle":
+                compiler.set_status(int(args.get("id", 0) or 0), args.get("on") is True)
+            await hub.send(ws, {"type": "compiled", "items": compiler.public_list()})
+        elif name in ("bench_summary", "bench_run"):
+            from . import bench
+
+            if name == "bench_run":
+                if hasattr(ws, "device_id"):
+                    raise PermissionError("Start the benchmark at the PC.")
+                await hub.broadcast({"type": "notice", "level": "info", "text": bench.start()})
+            await hub.send(ws, {"type": "bench", "summary": await asyncio.to_thread(bench.summary)})
+        elif name == "security_check":
+            from . import security_check
+
+            lines = await loop.run_in_executor(IO_POOL, security_check.run)
+            await hub.send(ws, {"type": "security", "policy": policy.status(), "checks": lines, "log": audit.verify()})
+        elif name == "policy_rule":
+            st = policy.set_rule(str(args.get("target", "")), str(args.get("action", "")))
+            await hub.broadcast({"type": "security", "policy": st})
+        elif name == "audit_recent":
+            await hub.send(ws, {"type": "security", "policy": policy.status(), "log": audit.verify(), "recent": audit.recent(int(args.get("limit", 30) or 30))})
+        elif name == "urgent_ack":
+            uid = str(args.get("id", ""))[:20]
+            dev = {"name": getattr(ws, "name", "HUD")}
+            await mobile.acknowledge_urgent(uid, dev)
+        elif name == "cancel_job" and job_manager:
             await job_manager.cancel(str(args.get("id", "")))
         elif name == "pause_job" and job_manager:
             await job_manager.pause(str(args.get("id", "")))
         elif name == "resume_job" and job_manager:
             await job_manager.resume(str(args.get("id", "")))
+        elif name == "cancel_team" and team_manager:
+            await team_manager.cancel(str(args.get("id", "")))
         elif name == "run_routine":
             await _hook_run_routine({"id": args.get("id")})
         elif name == "toggle_routine":
@@ -515,11 +1184,117 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             await hub.send(ws, {"type": "setup_result", "step": args.get("step", ""), **res})
             if res["ok"]:
                 await hub.broadcast({"type": "settings", "settings": settings.current()})
+        elif name == "profile_save":
+            values = dict(args.get("values") or {})
+            ident = {k: str(values.pop(k)) for k in ("user_name", "user_title", "city") if values.get(k) is not None}
+            if ident:
+                settings.update(ident)
+                await hub.broadcast({"type": "settings", "settings": settings.current()})
+            await asyncio.to_thread(user_profile.update, values)
+            await hub.broadcast({"type": "profile", "profile": user_profile.public()})
+        elif name == "set_language":
+            # Talk's "I speak" switch: English, or Urdu and English mixed. Switches the speech model too.
+            lang = str(args.get("lang", ""))
+            ok = await asyncio.to_thread(voice.set_language, lang)
+            await hub.send(ws, {"type": "language", "lang": config.LANGUAGE, "ok": ok, "stt": voice.stt_engine_name()})
+        elif name == "warm_voice":
+            voice.warm()
+            if agent is not None:
+                talk.prewarm(agent.brain)  # open the connection to the talk model while they are still speaking
         elif name == "lesson_delete":
             raw = args.get("id")
             if isinstance(raw, int) and not isinstance(raw, bool):
                 learning.delete(raw)
             await hub.broadcast({"type": "lessons", "items": learning.public_list()})
+        elif name == "memory_list":
+            await _broadcast_memories(ws, str(args.get("query", ""))[:200], str(args.get("kind", ""))[:20])
+        elif name == "memory_add":
+            saved = await asyncio.to_thread(
+                memories.remember, str(args.get("text", ""))[:400], str(args.get("kind", "")), "said", bool(args.get("pinned"))
+            )
+            if saved.action == "refused":
+                await hub.send(ws, {"type": "notice", "level": "warn", "text": f"Not saved: {saved.reason}."})
+            await _broadcast_memories()
+        elif name == "memory_update":
+            mid = _int_arg(args.get("id"))
+            if mid is not None:
+                text = args.get("text")
+                kind = args.get("kind")
+                pinned = args.get("pinned")
+                await asyncio.to_thread(
+                    memories.update,
+                    mid,
+                    str(text)[:400] if isinstance(text, str) else None,
+                    str(kind) if isinstance(kind, str) else None,
+                    pinned if isinstance(pinned, bool) else None,
+                )
+            await _broadcast_memories()
+        elif name == "memory_delete":
+            mid = _int_arg(args.get("id"))
+            if mid is not None:
+                await asyncio.to_thread(memories.delete, mid)
+            await _broadcast_memories()
+        elif name == "memory_forget_all":
+            if args.get("confirm") == "forget everything":  # the HUD asks twice before sending this
+                n = await asyncio.to_thread(memories.forget_everything)
+                await hub.send(ws, {"type": "notice", "level": "info", "text": f"Forgot {n} memories."})
+            await _broadcast_memories()
+        elif name == "memory_auto":
+            memories.set_auto(bool(args.get("on")))
+            await _broadcast_memories()
+        elif name == "skill_list":
+            await hub.send(ws, await asyncio.to_thread(_skills_payload))
+        elif name == "skill_run":
+            assert agent is not None
+            # Through the agent, so the skill's approvals, the screen lock and Stop all work as usual.
+            s = skills.find(str(args.get("name", ""))[:80])
+            if s is None:
+                await hub.send(ws, {"type": "notice", "level": "warn", "text": "That skill is gone."})
+            elif agent.busy:
+                await hub.send(ws, {"type": "notice", "level": "info", "text": "I'm busy; try again when I'm done."})
+            else:
+                values = {str(k)[:30]: str(v)[:200] for k, v in dict(args.get("params") or {}).items() if str(v).strip()}
+                extra = f" with {json.dumps(values, ensure_ascii=False)}" if values else ""
+                await agent.submit(f'Run the skill "{s.name}"{extra}.', voice=False)
+        elif name == "skill_delete":
+            await asyncio.to_thread(skills.delete, str(args.get("name", ""))[:80])
+            await hub.broadcast(await asyncio.to_thread(_skills_payload))
+        elif name == "skill_rename":
+            try:
+                await asyncio.to_thread(skills.rename, str(args.get("name", ""))[:80], str(args.get("to", ""))[:60])
+            except skills.SkillError as e:
+                await hub.send(ws, {"type": "notice", "level": "warn", "text": str(e)})
+            await hub.broadcast(await asyncio.to_thread(_skills_payload))
+        elif name == "skill_save_last":
+            text = await _hook_save_last_skill({"name": str(args.get("name", ""))[:60]})
+            await hub.send(ws, {"type": "notice", "level": "info", "text": text or "Saved."})
+        elif name == "record_start":
+            err = RECORDER.start(str(args.get("name", ""))[:60], "")
+            if err:
+                await hub.send(ws, {"type": "notice", "level": "warn", "text": err})
+            await hub.broadcast(_skills_payload())
+        elif name == "record_stop":
+            await asyncio.to_thread(RECORDER.stop, "you pressed Stop")
+            await hub.broadcast(_skills_payload())
+        elif name == "recall_set":
+            await asyncio.to_thread(screenmem.set_enabled, bool(args.get("on")))
+            await hub.broadcast(await asyncio.to_thread(_recall_payload))
+        elif name == "recall_exclude":
+            raw = args.get("items")
+            items = [str(x) for x in raw][:50] if isinstance(raw, list) else []
+            await asyncio.to_thread(screenmem.set_excluded, items)
+            await hub.broadcast(await asyncio.to_thread(_recall_payload))
+        elif name == "recall_search":
+            hits = await asyncio.to_thread(
+                screenmem.search, str(args.get("query", ""))[:200], str(args.get("when", ""))[:20], "", 20
+            )
+            await hub.send(ws, {"type": "recall_results", "query": str(args.get("query", ""))[:200],
+                                "items": [h.public() for h in hits]})
+        elif name == "recall_clear":
+            if args.get("confirm") == "forget everything":  # the HUD asks twice before sending this
+                n = await asyncio.to_thread(screenmem.clear)
+                await hub.send(ws, {"type": "notice", "level": "info", "text": f"Forgot {n} screen readings."})
+            await hub.broadcast(await asyncio.to_thread(_recall_payload))
         elif name == "autonomy_set":
             if bool(args.get("on")):
                 raw = args.get("minutes")
@@ -528,10 +1303,25 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             else:
                 autonomy.revoke()
             await hub.broadcast(autonomy.event())
+        elif name in ("connection_save", "connection_test", "connection_disconnect", "connection_signin"):
+            cid = str(args.get("id", ""))
+            values = {str(k): str(v) for k, v in dict(args.get("values") or {}).items() if isinstance(v, str | int)}
+            if name == "connection_save":
+                res = await asyncio.to_thread(connectors.save, cid, values)
+            elif name == "connection_signin":
+                await hub.send(ws, {"type": "connection_result", "id": cid, "ok": True, "pending": True,
+                                    "message": "Finish signing in in the browser tab that just opened..."})
+                res = await asyncio.to_thread(connectors.google_sign_in, values)
+            elif name == "connection_test":
+                res = await asyncio.to_thread(connectors.test, cid)
+            else:
+                res = await asyncio.to_thread(connectors.disconnect, cid)
+            await hub.send(ws, {"type": "connection_result", "id": cid, **res})
+            await hub.broadcast({"type": "connections", "items": connectors.public_list()})
         elif name == "provider_test":
             pid = str(args.get("provider", ""))
-            ok, text, models = await asyncio.to_thread(
-                onboarding.test_provider,
+            res = await asyncio.to_thread(
+                onboarding.check_provider,
                 pid,
                 str(args.get("key", "")),
                 str(args.get("model", "")),
@@ -543,11 +1333,20 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
                     "type": "provider_result",
                     "kind": "test",
                     "provider": pid,
-                    "ok": ok,
-                    "message": text,
-                    "models": models,
+                    "ok": res["ok"],
+                    "message": res["message"],
+                    "models": res["installed"],
+                    "catalog": res["catalog"],
+                    "model": res["model"],
                 },
             )
+        elif name == "provider_models":
+            # The Settings model picker: free and paid models, live from the provider when it can be asked.
+            pid = str(args.get("provider", ""))
+            cat = await asyncio.to_thread(
+                onboarding.catalog, pid, str(args.get("key", "")), str(args.get("base", ""))
+            )
+            await hub.send(ws, {"type": "provider_result", "kind": "models", "provider": pid, "ok": True, "message": "", "catalog": cat})
         elif name == "provider_save":
             assert agent is not None
             res = await asyncio.to_thread(onboarding.save_providers, dict(args.get("values") or {}), agent.brain)
@@ -622,6 +1421,12 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
                     "replaceable": args.get("action") in textactions.REPLACEABLE,
                 },
             )
+        elif name == "dictate":
+            # Dictation anywhere (Ctrl+Alt+D): the HUD already turned speech into text.
+            text = dictate.clean(str(args.get("text", ""))[:20000])
+            if text:
+                await loop.run_in_executor(UI_POOL, dictate.type_into_focused_app, text)
+            await hub.send(ws, {"type": "dictated", "text": text})
         elif name == "paste_back":
             await loop.run_in_executor(
                 UI_POOL, textactions.paste_back, int(args.get("hwnd") or 0), str(args.get("text", ""))
@@ -637,11 +1442,102 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             await hub.send(ws, _workspaces_payload())
     except Exception as e:
         logger.exception("HUD action %s failed", name)
-        await hub.send(ws, {"type": "notice", "level": "warn", "text": f"{name} failed: {e}"})
+        why = e.args[0] if isinstance(e, KeyError) and e.args else e  # KeyError's str() wraps it in quotes
+        await hub.send(ws, {"type": "notice", "level": "warn", "text": f"{name.replace('_', ' ').capitalize()} failed: {why}"})
+
+
+# ------------------------------------------------------------------ security
+
+
+@app.get("/api/security/check")
+async def api_security_check(x_jarvis_token: str | None = Header(default=None)):
+    """The security self-test (security_check.py), for scripts and the installer's health check."""
+    _check_http_token(x_jarvis_token)
+    from . import security_check
+
+    lines = await asyncio.to_thread(security_check.run)
+    return {"ok": not any(ln["ok"] is False for ln in lines), "checks": lines}
+
+
+@app.get("/api/calibration")
+async def api_calibration(x_jarvis_token: str | None = Header(default=None)):
+    """Settings > Clicks: the screen setup Zuvo sees and how well its clicks were measured to land."""
+    _check_http_token(x_jarvis_token)
+    from . import calibrate, grounding
+
+    st = await asyncio.to_thread(grounding.status)
+    return {**st, "mode": calibrate.mode(), "running": calibrate.running(), "last": calibrate.last()}
+
+
+@app.post("/api/calibration/run")
+async def api_calibration_run(x_jarvis_token: str | None = Header(default=None)):
+    """Settings > Clicks > "Check click accuracy": run the 3-second click test now, on the GUI thread."""
+    _check_http_token(x_jarvis_token)
+    from . import calibrate
+    from .agent import UI_POOL
+
+    if calibrate.mode() == "off":
+        return {"ok": False, "ran": False, "reason": "click calibration is off (JARVIS_CALIBRATE=off in .env)", "mode": "off"}
+    out = await asyncio.get_running_loop().run_in_executor(UI_POOL, calibrate.run, True)
+    return {**out, "mode": calibrate.mode()}
+
+
+@app.post("/api/security/lock")
+async def api_security_lock(request: Request, x_jarvis_token: str | None = Header(default=None)):
+    """Lock or unlock Zuvo from the HUD (Settings > Security). Phones can only lock, over their own port."""
+    _check_http_token(x_jarvis_token)
+    body = await request.json()
+    on = bool(isinstance(body, dict) and body.get("locked"))
+    st = policy.set_locked(on, by="HUD")
+    await hub.broadcast({"type": "security", "policy": st})
+    return st
+
+
+@app.get("/api/proofs")
+async def api_proofs(limit: int = 20, x_jarvis_token: str | None = Header(default=None)):
+    """Proof cards: rehearsed work with the independent checker's verdict (proofs.py)."""
+    _check_http_token(x_jarvis_token)
+    from . import proofs
+
+    return {"items": [proofs.public(p) for p in proofs.recent(max(1, min(limit, 50)))]}
+
+
+@app.get("/api/proofs/{pid}")
+async def api_proof(pid: str, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    from . import proofs
+
+    p = proofs.get(pid)
+    if not p:
+        raise HTTPException(404, "No such proof.")
+    return proofs.public(p, full=True)
+
+
+@app.post("/api/proofs/{pid}/decide")
+async def api_proof_decide(pid: str, request: Request, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    from . import proofs
+
+    body = await request.json()
+    approved = isinstance(body, dict) and body.get("approved") is True
+    if not proofs.get(pid):
+        raise HTTPException(404, "No such proof.")
+
+    class _Api:
+        name = "API"
+
+    await _proof_action(_Api(), "proof_decide", {"id": pid, "approved": approved})
+    return proofs.public(proofs.get(pid) or {"id": pid})
+
+
+@app.get("/api/security/audit")
+async def api_security_audit(limit: int = 50, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"verify": audit.verify(), "recent": audit.recent(limit), "policy": policy.status()}
 
 
 # ------------------------------------------------------------------ inbound API
-# Lets other tools drive Jarvis: phone shortcuts, Stream Deck, n8n, scripts, cron.
+# Lets other tools drive Zuvo: phone shortcuts, Stream Deck, n8n, scripts, cron.
 #   curl -X POST http://127.0.0.1:8000/api/command -H "X-Jarvis-Token: ..." \
 #        -H "Content-Type: application/json" -d '{"text": "lock my pc", "wait": true}'
 
@@ -650,7 +1546,11 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
 async def api_command(request: Request, x_jarvis_token: str | None = Header(default=None)):
     _check_http_token(x_jarvis_token)
     assert agent is not None
+    if not _api_limiter.allow():
+        raise HTTPException(429, "Too many commands - slow down.")
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected a JSON object")
     text = str(body.get("text", "")).strip()[:4000]
     if not text:
         raise HTTPException(400, "Missing 'text'")
@@ -666,9 +1566,40 @@ async def api_command(request: Request, x_jarvis_token: str | None = Header(defa
     return {"accepted": True}
 
 
+# Hand a big task to a team of agents that work at the same time:
+#   curl -X POST http://127.0.0.1:8000/api/team -H "X-Jarvis-Token: ..." -H "Content-Type: application/json" \
+#        -d '{"goal": "compare Notion, Obsidian and Logseq and draft a recommendation"}'
+
+
+@app.post("/api/team")
+async def api_team(request: Request, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    assert team_manager is not None
+    body = await request.json()
+    goal = str(body.get("goal", "")).strip()[:6000]
+    if not goal:
+        raise HTTPException(400, "Missing 'goal'")
+    parts = body.get("parts") if isinstance(body.get("parts"), list) else None
+    t = await team_manager.start(goal, str(body.get("title", ""))[:60], parts, source=str(body.get("source", "API"))[:40])
+    return {"accepted": True, "team": t.public()}
+
+
+@app.get("/api/teams")
+def api_teams(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"teams": team_manager.list() if team_manager else []}
+
+
+@app.post("/api/teams/{team_id}/cancel")
+async def api_team_cancel(team_id: str, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    ok = bool(team_manager and await team_manager.cancel(team_id))
+    return {"cancelled": ok}
+
+
 @app.post("/api/notify")
 async def api_notify(request: Request, x_jarvis_token: str | None = Header(default=None)):
-    """Make Jarvis announce something (e.g. 'Build finished', 'Someone is at the door')."""
+    """Make Zuvo announce something (e.g. 'Build finished', 'Someone is at the door')."""
     _check_http_token(x_jarvis_token)
     body = await request.json()
     text = str(body.get("text", "")).strip()[:1000]

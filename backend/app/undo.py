@@ -1,15 +1,15 @@
 """
-Undo journal: "Jarvis, undo that."
+Undo journal: "Zuvo, undo that."
 
-Before a tool that changes something runs, Jarvis snapshots what it's about
+Before a tool that changes something runs, Zuvo snapshots what it's about
 to change (the old file, the old setting, the old window position...). After
 the tool succeeds, the snapshot is recorded. Undo replays the inverse.
 
-Nothing is ever permanently deleted by an undo: files Jarvis created are
+Nothing is ever permanently deleted by an undo: files Zuvo created are
 moved to backend/undo/trash instead. Backups older than 7 days are pruned.
 
 Tools without a safe inverse (shell commands, typing into apps, integration
-calls) are still journalled as "can't undo automatically", so Jarvis can tell
+calls) are still journalled as "can't undo automatically", so Zuvo can tell
 you exactly what it did and what you'd have to reverse yourself.
 """
 
@@ -66,9 +66,9 @@ def _backup_file(path: Path) -> str | None:
 
 
 def _snap_write_file(args: dict) -> dict:
-    from .platform_utils import resolve_path
+    from .tools.files import new_file_path
 
-    p = resolve_path(str(args.get("path", "")))
+    p = new_file_path(str(args.get("path", "")))
     return {"path": str(p), "backup": _backup_file(p), "existed": p.exists()}
 
 
@@ -86,11 +86,59 @@ def _undo_write_file(d: dict) -> str:
     return f"{path.name} is already gone."
 
 
+def _snap_code_edit(args: dict) -> dict | None:
+    from . import codebase
+
+    try:
+        p, _root = codebase.file_in_project(str(args.get("path", "")), str(args.get("project", "")))
+    except Exception:
+        return None  # the edit will fail with a plain reason; nothing to journal
+    return {"path": str(p), "backup": _backup_file(p), "existed": p.exists()}
+
+
+def _undo_code_edit(d: dict) -> str:
+    return _undo_write_file(d)
+
+
+def _undo_git_commit(d: dict) -> str:
+    """Take back a commit Zuvo made, keeping the changes staged. Only while it is the latest and not pushed."""
+    from . import devmode
+
+    root, commit = Path(d.get("root", "")), str(d.get("commit", ""))
+    if not commit or not root.is_dir():
+        return "I don't know which commit that was any more."
+    head = devmode.run_git(root, "rev-parse", "HEAD").stdout.strip()
+    if head != commit:
+        return "That commit isn't the latest one any more, so I left it alone (undo it in VS Code's Source Control)."
+    if devmode.is_pushed(root, commit):
+        return "That commit is already pushed, so I won't rewrite it. I can make a revert commit instead if you like."
+    if devmode.run_git(root, "rev-parse", "--verify", "-q", commit + "^").returncode == 0:
+        devmode.git_check(root, "reset", "--soft", commit + "^")
+    else:
+        devmode.git_check(root, "update-ref", "-d", "HEAD")
+    return f"Took back commit {commit[:8]}. Your changes are still there, staged."
+
+
 def _snap_settings(_args: dict) -> dict:
     from . import settings
 
     cur = settings.current()
     return {k: cur[k] for k in ("tts_voice", "tts_rate", "confirm_level", "user_title", "city", "startup")}
+
+
+def _snap_places(args: dict) -> dict | None:
+    if not (args.get("kind") and args.get("folder")):
+        return None  # just listing
+    from . import save_places
+
+    return {"places": save_places.snapshot()}
+
+
+def _undo_places(d: dict) -> str:
+    from . import save_places
+
+    save_places.restore(d.get("places") or {})
+    return "Save locations put back."
 
 
 def _undo_settings(d: dict) -> str:
@@ -324,10 +372,23 @@ def _undo_files(d: dict) -> str:
     return ". ".join(notes) + "." if notes else "Nothing needed putting back."
 
 
+def _undo_proof(d: dict) -> str:
+    from . import sandbox
+
+    return sandbox.undo_commit(d)
+
+
 UndoSpec = tuple[Callable[[dict], Any], Callable[[dict], str], Callable[[dict, dict, str], dict] | None]
 
 SPECS: dict[str, UndoSpec] = {
     "write_file": (_snap_write_file, _undo_write_file, None),
+    "enter_rows": (lambda a: _snap_write_file({"path": a.get("target", "")}), _undo_write_file, None),
+    "check_data": (lambda a: _snap_write_file({"path": a["save_to"]}) if a.get("save_to") else None, _undo_write_file, None),
+    "code_edit": (_snap_code_edit, _undo_code_edit, None),
+    "git_commit": (lambda a: {}, _undo_git_commit, None),
+    "vscode_new_project": (lambda a: {}, _undo_files, None),
+    "save_locations": (_snap_places, _undo_places, None),
+    "proof_commit": (lambda a: {}, _undo_proof, None),
     "make_folder": (lambda a: {}, _undo_files, None),
     "copy_path": (lambda a: {}, _undo_files, None),
     "move_path": (lambda a: {}, _undo_files, None),
@@ -355,7 +416,7 @@ SPECS: dict[str, UndoSpec] = {
     "complete_commitment": (lambda a: {"id": int(a.get("id", 0))}, _undo_complete, None),
 }
 
-# Changes something but has no automatic inverse: journalled so Jarvis can be honest about it.
+# Changes something but has no automatic inverse: journalled so Zuvo can be honest about it.
 NOT_UNDOABLE_HINT = {
     "run_powershell": "shell commands can't be reversed automatically",
     "type_text": "press Ctrl+Z in that app to undo typing",
@@ -363,6 +424,9 @@ NOT_UNDOABLE_HINT = {
     "close_app": "closed apps can be reopened, but unsaved work can't be recovered",
     "power": "power actions can't be undone (shutdown/restart can be cancelled with 'cancel')",
     "open_app": "close the app to undo",
+    "git_push": "pushed commits are on the remote now; a revert commit is the safe way back",
+    "git_pull": "a pull can be undone in VS Code or with git reset to the previous commit",
+    "git_branch": "switch back, or delete the new branch, to undo",
 }
 
 

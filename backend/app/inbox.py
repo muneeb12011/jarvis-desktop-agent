@@ -1,10 +1,10 @@
 """
-File inbox: drop a .txt file into backend/inbox/ and Jarvis runs it as a
+File inbox: drop a .txt file into backend/inbox/ and Zuvo runs it as a
 command; the answer is appended to backend/inbox/replies.log.
 
 Handy for automation that can write files but can't call an API: a phone
 sync folder (OneDrive/Dropbox) pointed at the inbox, a scheduled script, a
-build step that tells Jarvis "announce: tests passed".
+build step that tells Zuvo "announce: tests passed".
 """
 
 from __future__ import annotations

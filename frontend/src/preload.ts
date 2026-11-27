@@ -2,7 +2,7 @@
  * The only bridge between the sandboxed HUD page and Electron.
  */
 
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 contextBridge.exposeInMainWorld("hud", {
   config: (): Promise<{ token: string; backend: string }> => ipcRenderer.invoke("hud:config"),
@@ -16,4 +16,14 @@ contextBridge.exposeInMainWorld("hud", {
   onListen: (cb: () => void) => ipcRenderer.on("hud:listen", () => cb()),
   onStop: (cb: () => void) => ipcRenderer.on("hud:stop", () => cb()),
   onTextAction: (cb: () => void) => ipcRenderer.on("hud:textAction", () => cb()),
+  onDictate: (cb: () => void) => ipcRenderer.on("hud:dictate", () => cb()),
+  // Files and folders for Zuvo: the backend runs on this PC, so the HUD hands over paths, not bytes.
+  pathForFile: (f: File): string => {
+    try {
+      return webUtils.getPathForFile(f) || "";
+    } catch {
+      return "";
+    }
+  },
+  pickPaths: (kind: "files" | "folder"): Promise<string[]> => ipcRenderer.invoke("hud:pickPaths", kind),
 });

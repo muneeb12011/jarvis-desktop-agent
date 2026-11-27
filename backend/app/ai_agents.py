@@ -2,7 +2,7 @@
 Other AI tools on this PC: find them, read what each one is doing, and say whether it needs you.
 
 Claude Code, Codex, Gemini CLI and Aider in a terminal; Cursor, Windsurf, Antigravity; the Claude, ChatGPT
-and local-model desktop apps; AI chats open in a browser. Jarvis finds them from running processes and
+and local-model desktop apps; AI chats open in a browser. Zuvo finds them from running processes and
 open windows (nothing is installed in them or sent anywhere), reads the visible text of their window with
 UI Automation, and turns the last lines into a plain state:
 

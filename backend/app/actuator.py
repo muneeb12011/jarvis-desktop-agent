@@ -16,10 +16,30 @@ class UserAbort(Exception):
 
 
 def rescale_point(x: int, y: int, scaled_size, original_size) -> tuple[int, int]:
-    """Map a coordinate in scaled-image space back to real screen pixels."""
-    sx, sy = scaled_size
-    ox, oy = original_size
-    return int(x * ox / sx), int(y * oy / sy)
+    """Map a coordinate in scaled-image space back to real screen pixels (grounding.py owns the maths)."""
+    from . import grounding
+
+    return grounding.shot_to_physical(x, y, scaled_size, original_size, (0, 0))
+
+
+class OffScreen(ValueError):
+    """A mouse action was refused because its point is not on a screen (or is on Zuvo's own window)."""
+
+
+def _place(x: int, y: int, checked: bool, kind: str) -> tuple[int, int]:
+    """Every point the mouse goes to passes here. `checked` = grounding.resolve already checked it and applied the
+    calibration; otherwise check it now (screen bounds, Zuvo's own window) and correct it. Never clamps."""
+    from . import calibrate, grounding
+
+    if calibrate.running():
+        calibrate.wait_until_done()  # the click test owns the mouse for its 3 seconds
+    if checked:
+        return int(x), int(y)
+
+    try:
+        return grounding.physical_send(x, y, kind)
+    except grounding.OutOfBounds as e:
+        raise OffScreen(str(e)) from e
 
 
 _pyautogui = None
@@ -76,16 +96,32 @@ def _guard(fn, *args, **kwargs):
         raise UserAbort("Failsafe triggered (mouse moved to a screen corner).") from e
 
 
-def click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+def click(x: int, y: int, button: str = "left", clicks: int = 1, *, checked: bool = False) -> None:
+    x, y = _place(x, y, checked, "click")
     gui = pg()
     _guard(gui.moveTo, x, y, duration=0.12)
     _guard(gui.click, x, y, clicks=clicks, interval=0.08, button=button)
 
 
-def drag(x1: int, y1: int, x2: int, y2: int) -> None:
+def drag(x1: int, y1: int, x2: int, y2: int, *, checked: bool = False) -> None:
+    x1, y1 = _place(x1, y1, checked, "drag")
+    x2, y2 = _place(x2, y2, checked, "drag")
     gui = pg()
     _guard(gui.moveTo, x1, y1, duration=0.1)
     _guard(gui.dragTo, x2, y2, duration=0.5, button="left")
+
+
+def raw_click(x: int, y: int) -> None:
+    """Calibration only (calibrate.py): click exactly here, with no correction, to measure where it lands.
+    Still refuses points off every screen."""
+    from . import grounding
+
+    why = grounding.check_point(x, y, None)
+    if why and "off every screen" in why:
+        raise OffScreen(why)
+    gui = pg()
+    _guard(gui.moveTo, int(x), int(y), duration=0.05)
+    _guard(gui.click, int(x), int(y))
 
 
 def type_text(text: str) -> None:
@@ -120,8 +156,9 @@ def hotkey(keys: list[str]) -> None:
         _guard(gui.hotkey, *keys, interval=0.05)
 
 
-def scroll(amount: int, x: int | None = None, y: int | None = None) -> None:
+def scroll(amount: int, x: int | None = None, y: int | None = None, *, checked: bool = False) -> None:
     gui = pg()
     if x is not None and y is not None:
+        x, y = _place(x, y, checked, "scroll")
         _guard(gui.moveTo, x, y, duration=0.1)
     _guard(gui.scroll, amount)

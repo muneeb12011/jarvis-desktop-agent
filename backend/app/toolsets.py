@@ -1,5 +1,5 @@
 """
-Dynamic toolsets. Jarvis has 70+ tools once integrations are loaded; sending
+Dynamic toolsets. Zuvo has 70+ tools once integrations are loaded; sending
 every schema on every request wastes tokens, burns free-tier quota faster,
 slows small local models to a crawl and makes tool choice worse.
 
@@ -43,10 +43,15 @@ CORE = {
     "update_plan",
     "take_note",
     "start_background_job",
+    "start_team",
     "run_routine",
 }
 
-CORE |= {"undo_last", "undo_last_request", "remember_about", "recall_about", "add_commitment", "list_commitments"}
+CORE |= {"update_profile"}
+CORE |= {"alert_phone"}  # Zuvo can always reach the user on their phone
+CORE |= {"powershell_help"}  # tiny schema; keeps shell commands right first time
+CORE |= {"run_skill"}  # skills replay in seconds; the model must always be able to reach them
+CORE |= {"about_me", "undo_last", "undo_last_request", "remember_about", "recall_about", "add_commitment", "list_commitments"}
 
 BUILTIN_GROUPS = {
     "files": [
@@ -61,10 +66,11 @@ BUILTIN_GROUPS = {
         "rename_path",
         "organize_folder",
         "download_file",
+        "search_documents",
     ],
     "windows": ["list_windows", "focus_window", "window_action", "close_app", "power", "set_brightness"],
     "screen_extra": ["scroll", "drag", "wait", "save_screenshot"],
-    "clipboard": ["clipboard_read", "clipboard_write"],
+    "clipboard": ["clipboard_read", "clipboard_write", "clipboard_history", "clipboard_restore"],
     "memory_extra": ["forget", "cancel_reminder", "list_notes", "list_lessons", "forget_lesson"],
     "assistant": [
         "jarvis_settings",
@@ -75,6 +81,8 @@ BUILTIN_GROUPS = {
         "cancel_job",
         "pause_job",
         "resume_job",
+        "team_status",
+        "cancel_team",
         "undo_history",
     ],
     "agents": ["ai_agents_overview", "ai_agent_detail", "ai_agent_control"],
@@ -83,6 +91,32 @@ BUILTIN_GROUPS = {
     "workspaces": ["save_workspace", "restore_workspace", "list_workspaces", "delete_workspace"],
     "people": ["complete_commitment", "list_people", "forget_about"],
     "headsup": ["headsup", "recent_headsups", "read_window_text"],
+    "leads": [
+        "set_lead_profile",
+        "find_leads",
+        "list_leads",
+        "lead_detail",
+        "draft_outreach",
+        "update_lead",
+        "add_lead",
+        "enrich_lead",
+        "export_leads",
+        "plan_comments",
+        "read_feed",
+        "save_screen_leads",
+        "save_comments",
+        "show_comment_drafts",
+        "approve_comments",
+        "next_comment",
+        "post_approved_comment",
+        "finish_comment",
+        "skip_comment",
+        "comment_report",
+    ],
+    "skills": ["start_recording", "stop_recording", "save_last_task_as_skill", "list_skills", "delete_skill"],
+    "screen_recall": ["screen_recall_search", "screen_recall_at"],
+    "security": ["security_check", "verify_action_log", "lock_jarvis"],
+    "proof": ["rehearse_web_form", "list_proofs"],
     "meeting": [
         "start_meeting",
         "stop_meeting",
@@ -95,27 +129,54 @@ BUILTIN_GROUPS = {
 _NAME_TO_GROUP = {name: g for g, names in BUILTIN_GROUPS.items() for name in names}
 
 GROUP_HELP = {
-    "files": "browse, read, write, find, open, copy, move, rename, tidy and download files and folders",
+    "proof": "rehearse a web form in a throwaway browser (nothing is sent until the user approves the proof card), list proof cards waiting for approval",
+    "security": "security self-test, check the tamper-evident action log, lock Zuvo so nothing can change",
+    "code": "understand and work on the user's own code projects: index a project folder, overview, map of a big repo and its areas, search the source, find where a function is defined and used, outline a file, read numbered lines, make exact edits (diff, approval, undo), open in VS Code, start a new project",
+    "git": "git for the user's projects: status, diff, log, commit, make/switch/delete branches, pull and push (those always ask), init",
+    "data_entry": "data entry work: read rows from Excel/CSV/PDF/pasted text, check records (missing fields, bad emails/phones/dates/amounts, duplicates), add rows to a CSV or Excel file with read-back, fill an on-screen form field by field with read-back",
+    "files": "browse, read (incl. PDF/Word/Excel/PowerPoint), search inside documents, write, find, open, copy, move, rename, tidy and download files and folders",
     "windows": "list/focus/minimize/close windows and apps, brightness, lock/sleep/shutdown",
     "screen_extra": "scroll, drag, wait for UI, save a screenshot to disk",
-    "clipboard": "read or set the clipboard",
+    "clipboard": "read or set the clipboard, see what was copied earlier today and put an old clip back",
     "memory_extra": "forget facts, cancel reminders, list notes, see and delete what you've learned about how the user likes things",
-    "assistant": "Jarvis's own settings, integrations status/reload, background job list/detail/pause/resume/cancel",
+    "assistant": "Zuvo's own settings, integrations status/reload, background job list/detail/pause/resume/cancel",
     "agents": "see which other AI tools are running (Claude Code, Cursor, Codex...), what each is doing, which one needs the user, and nudge one",
     "routines": "create/list/delete automations that run on a schedule or when something happens",
     "activity": "the user's computer activity history: time spent per app, what they were doing when",
     "workspaces": "save and restore window layouts (e.g. a 'coding' setup)",
     "people": "mark promises done, list or forget known people and projects",
     "headsup": "screen-aware help on/off/mute, what it last pointed out, read a window's text (terminal output)",
+    "leads": "find clients and leads from public job boards and 'who is hiring' posts, score them, save them, write outreach drafts (never sends), export to CSV, and comment on many posts at once (plan, write, approve, post)",
+    "skills": "learn a task by watching the user do it once ('watch me'), save the task you just did as a skill, list or delete skills",
+    "screen_recall": "search the text the user had on screen earlier (prices, errors, messages, pages they saw), or what was on screen at a time",
     "meeting": "record/transcribe a call or meeting, its summary and action items, past meeting notes",
 }
 
 # Cheap keyword routing so common requests don't need an extra round trip.
 _KEYWORDS: list[tuple[str, str]] = [
+    (r"\b(web ?form|contact form|sign ?up form|submit (the|this|a) form|fill (in |out )?(the |this |a )?(web|online|contact|sign ?up|order|booking|registration) ?form|rehears\w*|dry ?run|proofs?|receipts?)\b", "proof"),
+    (r"\b(security|secure|lock (yourself|zuvo|jarvis|down)|lockdown|action log|audit|hacked|stolen)\b", "security"),
     (
-        r"\b(file|folder|pdf|docx?|download|desktop|document|read the|save (it|this) (to|as)|csv|move|copy|rename|"
+        r"\b(data ?entry|enter (the|these|this|them|all|each|every)|fill (in |out )?(the |this |these |a )?(form|forms|sheet|spreadsheet)|"
+        r"form filling|add (these|them|the rows?|rows?) to|rows?|records?|spreadsheet|excel|xlsx|csv|"
+        r"check (the|this|these|my) (data|sheet|list|records)|duplicates?|invoices?|typ(e|ing) (it|them|this) (in|into))\b",
+        "data_entry",
+    ),
+    (
+        r"\b(file|folder|pdf|docx?|xlsx?|pptx?|excel|spreadsheet|word doc|powerpoint|slides?|invoice|contract|resume|cv|download|desktop|documents?|mentions?|read the|save (it|this) (to|as)|csv|move|copy|rename|"
         r"organi[sz]e|tidy|declutter|sort (my|the))\b",
         "files",
+    ),
+    (
+        r"\b(codebase|code ?base|repo|repository|source code|my code|the code|project folder|function|class|method|refactor|"
+        r"bug|stack ?trace|implement|endpoint|module|import|unit tests?|vs ?code|vscode|visual studio code|my editor|new project|scaffold|"
+        r"developer mode|dev mode|\w+\.(py|ts|tsx|js|jsx|go|rs|java|cs|cpp|php|rb|kt))\b",
+        "code",
+    ),
+    (
+        r"\b(git|commit|commits|committed|push|pull|branch|branches|merge|stash|diff|staged|unstaged|uncommitted|"
+        r"github|gitlab|repo status|what changed|changes in (my|the) (code|project|repo))\b",
+        "git",
     ),
     (r"\b(window|minimi[sz]e|maximi[sz]e|close|lock|shut ?down|restart|sleep|brightness|switch to)\b", "windows"),
     (
@@ -124,12 +185,13 @@ _KEYWORDS: list[tuple[str, str]] = [
         r"needs? me|waiting for me)\b",
         "agents",
     ),
-    (r"\b(clipboard|copied|paste)\b", "clipboard"),
+    (r"\b(clipboard|copied|copy|paste|pasted)\b", "clipboard"),
     (
         r"\b(forget|cancel|notes?|what (have|did) you (learn|learned)|my rules|why did you do (it|that) that way)\b",
         "memory_extra",
     ),
-    (r"\b(setting|voice|speak (faster|slower)|integration|plugin|background|jobs?)\b", "assistant"),
+    (r"\b(save (location|folder)s?|where (do|will|did) you save|save (my |the )?(files|downloads|screenshots|notes) (to|in))\b", "assistant"),
+    (r"\b(setting|voice|speak (faster|slower)|integration|plugin|background|jobs?|teams?|parallel)\b", "assistant"),
     (
         r"\b(routine|automat|every (day|morning|evening|week|hour|monday|weekday)|whenever|when i open|"
         r"each time|schedule)\b",
@@ -140,6 +202,10 @@ _KEYWORDS: list[tuple[str, str]] = [
         r"productiv|activity|history)\b",
         "activity",
     ),
+    (
+        r"\b(leads?|prospects?|clients?|customers?|outreach|who.s hiring|who is hiring|find me (work|gigs?)|freelance (work|gigs?))\b",
+        "leads",
+    ),
     (r"\b(workspace|layout|setup|arrange)\b", "workspaces"),
     (r"\b(done with|finished|completed|delivered|who do i know|people|projects|forget|don.t know)\b", "people"),
     (
@@ -149,6 +215,20 @@ _KEYWORDS: list[tuple[str, str]] = [
     ),
     (r"\b(meeting|call|standup|stand-up|minutes|transcri\w*|take notes|action items)\b", "meeting"),
     (r"\b(scroll|drag|wait for)\b", "screen_extra"),
+    (
+        r"\b(skills?|watch me|let me show you|show you how|learn (how|this)|record (this|me|what i do)|save (that|this|it) as|"
+        r"remember how (you|to)|stop (watching|recording)|shortcut for (this|that))\b",
+        "skills",
+    ),
+    (
+        r"\b(i saw|i was reading|on (my|the) screen|did i see|i had open|was showing|seen earlier|saw (it|that|a|an|the)|"
+        r"screen recall|what did (it|that|the)( \w+)? (say|show)|the (price|number|error|message|link|address) (i|that))\b",
+        "screen_recall",
+    ),
+    # Social sites and "comment on posts": the batch-comment tools, scrolling, and reading page text without vision.
+    (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|comment(s|ing)? on|posts?)\b", "leads"),
+    (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|posts?|comment(s|ing)? on)\b", "screen_extra"),
+    (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|posts?|comment(s|ing)? on)\b", "headsup"),
     (
         r"(https?://|www\.|\.com\b|\.org\b|\.io\b|website|web ?page|browser|tab|log ?in|sign ?in|form|"
         r"checkout|github|gmail|youtube\.com)",
@@ -179,11 +259,14 @@ def available_groups(tools: dict[str, Tool], allow_gui: bool = True) -> dict[str
 def keyword_groups(text: str, known: set[str]) -> set[str]:
     low = text.lower()
     hits = {g for pattern, g in _KEYWORDS if re.search(pattern, low)}
+    from . import connectors  # Connections (Gmail, Slack, Notion...) route by their own keywords
+
+    hits |= connectors.keyword_hits(low)
     # Mentioning an integration by name switches it on ("ask github...", "home assistant").
     for g in known:
         if ":" in g:
             name = g.split(":", 1)[1].replace("_", " ")
-            if name and name in low:
+            if name and re.search(rf"\b{re.escape(name)}\b", low):  # whole words: "x" must not match "next"
                 hits.add(g)
     return hits & known
 

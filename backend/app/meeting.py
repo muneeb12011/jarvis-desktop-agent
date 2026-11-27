@@ -1,10 +1,10 @@
 """
 Meeting copilot.
 
-"Jarvis, take notes on this call" -> records your microphone and what your
+"Zuvo, take notes on this call" -> records your microphone and what your
 PC is playing (the other people on Meet/Zoom/Teams/Discord), transcribes it
 locally with Whisper as it goes, labelled "You" and "Them". When you say
-"stop the meeting", Jarvis writes a summary with decisions and action items,
+"stop the meeting", Zuvo writes a summary with decisions and action items,
 saves the notes to Documents\\Jarvis Meetings, and offers to track your action
 items as reminders and promises.
 
@@ -12,7 +12,7 @@ Privacy and consent:
 - Audio is never saved; only the text transcript is kept.
 - Transcription runs on this PC. Only the finished transcript goes to the
   model, once, for the summary.
-- A red REC indicator stays on screen the whole time, and Jarvis reminds
+- A red REC indicator stays on screen the whole time, and Zuvo reminds
   you to tell the others they're being transcribed (the law requires it in
   many places).
 - Stops on its own after 3 hours, or after 10 minutes with no speech.
@@ -454,13 +454,20 @@ def parse_summary(raw: str, fallback_title: str) -> dict:
 
 
 def notes_dir() -> Path:
+    """Where meeting notes go: Settings > Save locations, else Documents\\Jarvis Meetings."""
+    from . import save_places
+
+    return save_places.override("meetings") or default_notes_dir()
+
+
+def default_notes_dir() -> Path:
     """The real Documents folder (it's often redirected to OneDrive)."""
     base = Path.home() / "Documents"
     if IS_WINDOWS:
         buf = ctypes.create_unicode_buffer(260)
         if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:  # CSIDL_PERSONAL
             base = Path(buf.value)
-    return base / "Jarvis Meetings"
+    return base / "Jarvis Meetings"  # folder kept from before the rename
 
 
 def _is_me(owner: str) -> bool:

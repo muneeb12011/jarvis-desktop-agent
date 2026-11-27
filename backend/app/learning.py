@@ -1,5 +1,5 @@
 """
-Learning: how Jarvis gets better at working for YOU.
+Learning: how Zuvo gets better at working for YOU.
 
 Two things, both visible to you and both easy to undo:
 
@@ -12,7 +12,7 @@ LESSONS: short rules about how you like things done.
   carry everything everywhere. Repeating a lesson makes it stronger; the weakest are pruned past a limit.
 
 HABITS: a task you keep asking for ("brief me on my calendar") on several different days is noticed,
-  and Jarvis offers ONCE to turn it into a routine.
+  and Zuvo offers ONCE to turn it into a routine.
 
 Safety, because a learning system is also an attack surface:
   - Lessons come only from what you typed or said in the HUD (main.py calls these functions for HUD messages
@@ -126,7 +126,7 @@ _STOP = frozenset(
 )
 
 _CAPTURE = re.compile(
-    r"^\W*(?:(?:ok(?:ay)?|jarvis|please|and|so|hey)\W+)*"
+    r"^\W*(?:(?:ok(?:ay)?|zuvo|jarvis|please|and|so|hey)\W+)*"
     r"(?P<core>(?:from now on|going forward|in (?:the )?future|next time|always|never|whenever i|every time i)\b.*)$",
     re.I | re.S,
 )
@@ -302,7 +302,7 @@ def relevant(request: str) -> list[Lesson]:
 
 
 def prompt_block(request: str = "") -> str:
-    """Added to the system prompt: what the user has taught Jarvis that matters for this request."""
+    """Added to the system prompt: what the user has taught Zuvo that matters for this request."""
     parts = []
     shown = relevant(request)
     if shown:
@@ -370,7 +370,7 @@ _offered_cache: dict[str, tuple[float, str]] = {}
 
 def _norm_goal(goal: str) -> str:
     g = re.sub(r"[^a-z0-9 ]+", " ", (goal or "").lower())
-    g = re.sub(r"\b(?:jarvis|please|hey|ok|okay)\b", " ", g)
+    g = re.sub(r"\b(?:zuvo|jarvis|please|hey|ok|okay)\b", " ", g)
     return " ".join(g.split())
 
 
@@ -427,4 +427,14 @@ def habit_block(request: str = "") -> str:
         "no, drop it. Don't bring it up again."
     )
     _offered_cache[request] = (time.time(), block)
+    _trim_offered_cache()
     return block
+
+
+def _trim_offered_cache(limit: int = 64) -> None:
+    """One entry per distinct request would otherwise pile up for as long as Zuvo runs."""
+    now = time.time()
+    for k in [k for k, (t, _) in _offered_cache.items() if now - t >= 600]:
+        _offered_cache.pop(k, None)
+    while len(_offered_cache) > limit:
+        _offered_cache.pop(next(iter(_offered_cache)))

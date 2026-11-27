@@ -222,7 +222,7 @@ def test_overview_includes_jarvis_background_tasks(world, monkeypatch):
     )
     monkeypatch.setattr(jobs, "MANAGER", mgr)
     out = agent_tools.ai_agents_overview().text
-    assert '[job:ab12] Jarvis background task "Sort my downloads" | running | 4 steps now: move_path' in out
+    assert '[job:ab12] Zuvo background task "Sort my downloads" | running | 4 steps now: move_path' in out
     assert "cd34" not in out  # finished ones aren't "running"
 
 

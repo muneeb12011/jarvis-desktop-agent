@@ -1,12 +1,12 @@
 """
-Background jobs: hand Jarvis something long ("research the best laptops under
+Background jobs: hand Zuvo something long ("research the best laptops under
 $800 and write me a comparison", "go through my Downloads and tell me what's
 taking space") and keep talking to it while the job runs.
 
 Each job is a separate agent with its own conversation, sharing the brain and
 tools. Jobs don't get the mouse/keyboard (that would fight with you and the
 main agent); risky actions still ask for your approval in the HUD. When a job
-finishes Jarvis tells you, and the result is fed into the main conversation so
+finishes Zuvo tells you, and the result is fed into the main conversation so
 you can ask follow-up questions about it.
 
 Every job keeps a plain-language activity log (what it did, what came of it, what it said it was doing),
@@ -37,8 +37,8 @@ You are running as a background job the user delegated, while they do other thin
 - You cannot use the mouse/keyboard tools. Use web, file, shell and integration tools.
 - Before each group of tool calls, write ONE short plain sentence saying what you're about to do and why. \
 The user can read these while you work.
-- If the result is longer than a few paragraphs, save it as a Markdown file under the user's
-  Documents\\Jarvis folder (write_file, path like "documents/Jarvis/<short-name>.md") and say where it is.
+- If the result is longer than a few paragraphs, save it as a Markdown file in the user's folder for files
+  Zuvo makes (write_file, path like "jarvis/<short-name>.md") and say where it is.
 - Finish with a 1-3 sentence summary of what you found or did.
 """
 
@@ -210,6 +210,15 @@ class JobManager:
         logger.info("Job %s started (%s): %s", job.id, source, task[:120])
         return job
 
+    KEEP_FINISHED = 30  # finished jobs kept in memory; older ones are still in agent_log.db
+
+    def _forget_old(self) -> None:
+        finished = sorted(
+            (j for j in self.jobs.values() if j.status not in ("queued", "running")), key=lambda j: j.ended or 0
+        )
+        for j in finished[: max(0, len(finished) - self.KEEP_FINISHED)]:
+            self.jobs.pop(j.id, None)
+
     def _save(self, job: Job) -> None:
         try:
             db.save_job(job.record())
@@ -261,6 +270,11 @@ class JobManager:
         job.waiting = ""
         if job.watchdog:
             job.watchdog.cancel()
+        # A finished job keeps its result and activity, not its whole agent (conversation, screenshots, tools).
+        # Without this every background task ever run stayed in RAM until Zuvo restarted.
+        job.agent = None
+        job.watchdog = None
+        self._forget_old()
         self._save(job)
         await self._publish(job)
         if job.status in ("done", "failed"):
@@ -341,6 +355,8 @@ class JobManager:
         elif kind == "narration" and event.get("text"):
             job.note("note", str(event["text"]))
             await self._publish(job)
+        elif kind in ("urgent", "phone_alert"):
+            await self.broadcast(event)  # "Zuvo needs you" from a helper still reaches the phone
         elif kind in ("confirm_request", "confirm_closed"):
             if kind == "confirm_request":
                 event = {**event, "reason": f"[Background: {job.title}] {event.get('reason', '')}"}

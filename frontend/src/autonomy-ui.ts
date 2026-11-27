@@ -33,14 +33,14 @@ function renderAutonomy(state?: AutoState) {
   if (pill) {
     pill.hidden = !s.active;
     pill.textContent = "acting freely";
-    pill.title = `Jarvis is working without asking${s.until ? ` until ${autoClock(s.until)}` : ""}. Click to make it ask again.`;
+    pill.title = `${assistantName} is working without asking${s.until ? ` until ${autoClock(s.until)}` : ""}. Click to make it ask again.`;
   }
 
   const toggle = document.getElementById("autoToggle") as HTMLButtonElement | null;
   const note = document.getElementById("autoState");
   if (toggle) {
     toggle.setAttribute("aria-pressed", String(s.active));
-    toggle.textContent = s.active ? "Make Jarvis ask again" : "Work without asking";
+    toggle.textContent = s.active ? `Make ${assistantName} ask again` : "Work without asking";
     toggle.classList.toggle("on", s.active);
   }
   if (note) {
@@ -48,7 +48,7 @@ function renderAutonomy(state?: AutoState) {
       ? s.until
         ? `On until ${autoClock(s.until)}.`
         : "On until you stop it."
-      : "Off. Jarvis asks before making changes.";
+      : `Off. ${assistantName} asks before making changes.`;
   }
 }
 

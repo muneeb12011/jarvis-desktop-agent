@@ -14,10 +14,10 @@ from typing import Any
 
 from PIL import ImageDraw, ImageFont
 
-from .. import actuator, capture, pixel_eyes, uia, winapi
+from .. import actuator, capture, grounding, pixel_eyes, uia, winapi
 from . import ToolResult, tool
 
-STATE: dict[str, Any] = {"frame": None, "elements": []}
+STATE: dict[str, Any] = {"frame": None, "elements": [], "deferred": False}
 
 _COLORS = ["#ff3b6b", "#18e0ff", "#ffd400", "#7cff4f", "#ff8a00", "#c77dff"]
 
@@ -31,9 +31,37 @@ def _font(size: int):
     return ImageFont.load_default()
 
 
+def set_deferred(on: bool) -> None:
+    """While on, actions skip their own screenshot: the agent looks once after the last action of the turn.
+
+    This keeps the numbered controls from the screenshot the model planned against valid for every action in the
+    turn (re-numbering after each click made a chained click_element/type_text hit the wrong control), and saves a
+    capture plus an accessibility walk per action.
+    """
+    STATE["deferred"] = bool(on)
+
+
+def _front() -> None:
+    """The person typed the request into the HUD, so it has focus: put the app behind it in front first."""
+    try:
+        from .. import winapi
+
+        winapi.bring_work_window_forward()
+    except Exception:
+        pass
+
+
 def _observe(note: str = "", monitor: int = 1, mark: bool = True) -> ToolResult:
+    if STATE.get("deferred"):
+        time.sleep(0.12)  # a short settle so the next chained action lands on the updated UI
+        return ToolResult(f"{note} (Screen shown after the last action of this turn.)".strip())
     time.sleep(0.35)  # let the UI settle after an action
+    _front()
     frame = capture.grab(monitor)
+    try:
+        frame.target = grounding.target_from(winapi.work_window())  # the window this screenshot is for
+    except Exception:
+        frame.target = None
     elements = uia.interactive_elements() if mark else []
     seen_note = ""
     if mark and frame.full is not None and pixel_eyes.should_look(len(elements)):
@@ -67,7 +95,8 @@ def _observe(note: str = "", monitor: int = 1, mark: bool = True) -> ToolResult:
     title = uia.foreground_title()
     header = [note] if note else []
     header.append(
-        f"Screen {frame.scaled_size[0]}x{frame.scaled_size[1]} (coordinates below are in this space). "
+        f"Screen {frame.scaled_size[0]}x{frame.scaled_size[1]} pixels: click(x, y) takes pixels of THIS image, "
+        f"x from 0 to {frame.scaled_size[0] - 1} and y from 0 to {frame.scaled_size[1] - 1} (not a 0-1000 scale). "
         f"Focused window: '{title or 'unknown'}'."
     )
     if seen_note:
@@ -109,6 +138,45 @@ def _frame():
     return STATE["frame"]
 
 
+OffScreen = grounding.OutOfBounds
+
+
+def to_pixels(x: float, y: float, size: tuple[int, int]) -> tuple[float, float, str]:
+    """The model's point in screenshot pixels (grounding.model_to_shot: 0-1000 grid answers are read as a grid,
+    anything else outside the image is refused)."""
+    return grounding.model_to_shot(x, y, size)
+
+
+def _point(x, y, kind: str = "click") -> tuple[tuple[int, int], str]:
+    """Model point -> where to send the cursor, checked against the screen, the target window and Zuvo's own
+    window, with the calibration applied and the click logged (grounding.resolve). Raises OffScreen."""
+    f = _frame()
+    r = grounding.resolve(x, y, f, getattr(f, "target", None), kind)
+    return r.send, r.note
+
+
+def _element_point(el, kind: str = "click_element") -> tuple[int, int]:
+    """A numbered control's centre (already desktop pixels), checked like a click."""
+    f = STATE.get("frame")
+    target = getattr(f, "target", None) if f is not None else None
+    x, y = el.center
+    if target is not None:
+        now = grounding._window_now(target)
+        if now is not None and tuple(now.rect) != tuple(target.rect):
+            r0, r1 = target.rect, tuple(int(v) for v in now.rect)
+            if (r0[2] - r0[0], r0[3] - r0[1]) != (r1[2] - r1[0], r1[3] - r1[1]):
+                reason = f"'{target.title}' changed size since the screenshot. Take a new screenshot."
+                grounding.log_refused(kind, (x, y), None, reason)
+                raise OffScreen(reason)
+            x, y = x + r1[0] - r0[0], y + r1[1] - r0[1]
+            target = grounding.Target(target.hwnd, target.pid, target.title, r1, target.app)
+    why = grounding.check_point(x, y, target)
+    if why:
+        grounding.log_refused(kind, (x, y), None, why)
+        raise OffScreen(why)
+    return grounding.physical_send(x, y, kind)
+
+
 @tool(
     "screenshot",
     "Look at the screen. Returns the image with clickable controls outlined and numbered. "
@@ -118,6 +186,7 @@ def _frame():
     ui_thread=True,
 )
 def screenshot(monitor: int = 1) -> ToolResult:
+    STATE["deferred"] = False
     return _observe(monitor=monitor)
 
 
@@ -134,14 +203,18 @@ def click_element(id: int, button: str = "left", double: bool = False) -> ToolRe
     match = next((e for e in STATE["elements"] if e.id == int(id)), None)
     if not match:
         return ToolResult(f"No element [{id}] in the latest screenshot. Take a new screenshot.", ok=False)
-    x, y = match.center
-    actuator.click(x, y, button=button, clicks=2 if double else 1)
+    try:
+        x, y = _element_point(match)
+    except OffScreen as e:
+        return ToolResult(f"Not clicked: {e}", ok=False)
+    actuator.click(x, y, button=button, clicks=2 if double else 1, checked=True)
     return _observe(f"Clicked [{id}] {match.control_type} '{match.name}'.")
 
 
 @tool(
     "click",
-    "Click at x,y in the latest screenshot's coordinate space (use when there is no numbered control for the target).",
+    "Click at x,y: pixels of the latest screenshot (its size is in the screenshot text; not a 0-1000 grid). "
+    "Use only when there is no numbered control for the target.",
     {
         "x": {"type": "integer"},
         "y": {"type": "integer"},
@@ -154,9 +227,12 @@ def click_element(id: int, button: str = "left", double: bool = False) -> ToolRe
     mutates=True,
 )
 def click(x: int, y: int, button: str = "left", double: bool = False) -> ToolResult:
-    sx, sy = _frame().to_screen(x, y)
-    actuator.click(sx, sy, button=button, clicks=2 if double else 1)
-    return _observe(f"Clicked at ({x},{y}).")
+    try:
+        (sx, sy), note = _point(x, y)
+    except OffScreen as e:
+        return ToolResult(f"Not clicked: {e}", ok=False)
+    actuator.click(sx, sy, button=button, clicks=2 if double else 1, checked=True)
+    return _observe(f"Clicked at ({x},{y}).{note}")
 
 
 @tool(
@@ -170,15 +246,39 @@ def click(x: int, y: int, button: str = "left", double: bool = False) -> ToolRes
     mutates=True,
 )
 def type_text(text: str, element_id: int | None = None, press_enter: bool = False) -> ToolResult:
+    if element_id is None:
+        _front()  # typing must never land in the HUD's own box
     if element_id is not None:
         match = next((e for e in STATE["elements"] if e.id == int(element_id)), None)
         if match:
-            actuator.click(*match.center)
+            try:
+                pos = _element_point(match, "type_text")
+            except OffScreen as e:
+                return ToolResult(f"Not typed: {e}", ok=False)
+            actuator.click(*pos, checked=True)
             time.sleep(0.15)
     actuator.type_text(text)
+    check = ""
     if press_enter:
+        before = uia.focused_value()
         actuator.hotkey(["enter"])
-    return _observe(f"Typed {len(text)} characters{' and pressed Enter' if press_enter else ''}.")
+        check = send_check(text, before)
+    return _observe(f"Typed {len(text)} characters{' and pressed Enter' if press_enter else ''}.{check}")
+
+
+def send_check(text: str, before: str | None, wait: float = 0.6) -> str:
+    """Hard evidence for "was it sent?": a chat box that held the text and is empty after Enter sent it; a box
+    that still holds it did not. Apps that don't expose the box's text give 'unknown' (never a guess)."""
+    if before is None:
+        return " [send-check: unknown]"
+    time.sleep(wait)
+    after = uia.focused_value()
+    t = " ".join(text.split())[:200]
+    if after is not None and t and t in " ".join(after.split()):
+        return " [send-check: still-in-box] The text is still in the box, so it was NOT sent."
+    if t and t in " ".join(before.split()) and after is not None and not after.strip():
+        return " [send-check: cleared] The box emptied after Enter."
+    return " [send-check: unknown]"
 
 
 @tool(
@@ -191,8 +291,12 @@ def type_text(text: str, element_id: int | None = None, press_enter: bool = Fals
     mutates=True,
 )
 def press_keys(keys: list[str]) -> ToolResult:
+    _front()
+    norm = actuator.normalize_keys(keys)
+    before = uia.focused_value() if norm == ["enter"] else None
     actuator.hotkey(keys)
-    return _observe(f"Pressed {'+'.join(actuator.normalize_keys(keys))}.")
+    check = send_check(before, before) if before and before.strip() else ""
+    return _observe(f"Pressed {'+'.join(norm)}.{check}")
 
 
 @tool(
@@ -208,8 +312,15 @@ def press_keys(keys: list[str]) -> ToolResult:
     ui_thread=True,
 )
 def scroll(amount: int, x: int | None = None, y: int | None = None) -> ToolResult:
-    pos = _frame().to_screen(x, y) if x is not None and y is not None else (None, None)
-    actuator.scroll(int(amount) * 120, *pos)
+    _front()
+    if x is not None and y is not None:
+        try:
+            pos, _ = _point(x, y, "scroll")
+        except OffScreen as e:
+            return ToolResult(f"Not scrolled: {e}", ok=False)
+    else:
+        pos = (None, None)
+    actuator.scroll(int(amount) * 120, *pos, checked=pos[0] is not None)
     return _observe(f"Scrolled {amount}.")
 
 
@@ -223,9 +334,13 @@ def scroll(amount: int, x: int | None = None, y: int | None = None) -> ToolResul
     mutates=True,
 )
 def drag(x1: int, y1: int, x2: int, y2: int) -> ToolResult:
-    f = _frame()
-    actuator.drag(*f.to_screen(x1, y1), *f.to_screen(x2, y2))
-    return _observe("Dragged.")
+    try:
+        a, n1 = _point(x1, y1, "drag")
+        b, n2 = _point(x2, y2, "drag")
+    except OffScreen as e:
+        return ToolResult(f"Not dragged: {e}", ok=False)
+    actuator.drag(*a, *b, checked=True)
+    return _observe("Dragged." + (n1 or n2))
 
 
 @tool(

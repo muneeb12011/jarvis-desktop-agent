@@ -1,5 +1,5 @@
-# Jarvis first-run setup for the installed app (called by the app itself, see frontend/src/runtime.ts).
-# Gets a private Python 3.11 with uv, installs Jarvis's packages and the speech model.
+# Zuvo first-run setup for the installed app (called by the app itself, see frontend/src/runtime.ts).
+# Gets a private Python 3.11 with uv, installs Zuvo's packages and the speech model.
 # Progress lines: "@@STEP n total text"; result: "@@DONE" or "@@FAIL message".
 param(
     [Parameter(Mandatory = $true)][string]$Backend,
@@ -77,7 +77,7 @@ try {
     $env:UV_PYTHON_INSTALL_DIR = Join-Path $Runtime "python"
     $env:UV_CACHE_DIR = Join-Path $Runtime "cache"
     $env:UV_NO_PROGRESS = "1"
-    # Jarvis's own Python 3.11, never whichever Python happens to be installed on this PC: that one can be
+    # Zuvo's own Python 3.11, never whichever Python happens to be installed on this PC: that one can be
     # uninstalled later, or be the Microsoft Store stub.
     $env:UV_PYTHON_PREFERENCE = "only-managed"
 
@@ -95,12 +95,12 @@ try {
             Remove-Item -Recurse -Force $venv, $env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
             Run $uv @("venv", "--python", "3.11", "--seed", $venv)
             if (-not (Test-Python $py)) {
-                throw "Jarvis's Python was installed but won't start: $(Get-PythonError $py). Antivirus or Windows Smart App Control may be blocking it; allow $Runtime and try again."
+                throw "Zuvo's Python was installed but won't start: $(Get-PythonError $py). Antivirus or Windows Smart App Control may be blocking it; allow $Runtime and try again."
             }
         }
     }
 
-    Step 3 "Installing Jarvis's packages (the longest step)"
+    Step 3 "Installing Zuvo's packages (the longest step)"
     Run $uv @("pip", "install", "--python", $py, "-r", (Join-Path $Backend "requirements.txt"), "-r", (Join-Path $Backend "requirements-voice.txt"))
 
     Step 4 "Downloading the speech recognition model"

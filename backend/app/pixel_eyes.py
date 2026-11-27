@@ -3,10 +3,10 @@ Pixel eyes: numbered click targets for apps that don't describe themselves.
 
 UI Automation gives exact buttons for most Windows apps, but plenty of apps
 expose almost nothing: games, many Electron apps, remote desktops, video
-players, canvas tools. Before this, Jarvis fell back to guessing pixel
+players, canvas tools. Before this, Zuvo fell back to guessing pixel
 coordinates from a downscaled screenshot.
 
-Now, when the accessibility tree is thin, Jarvis reads the window's pixels:
+Now, when the accessibility tree is thin, Zuvo reads the window's pixels:
 - every word/label on screen via OCR (Windows' built-in OCR engine when
   available, RapidOCR otherwise), grouped into clickable phrases, and
 - icon-sized shapes (toolbar buttons, close/settings icons) via edge detection.

@@ -2,7 +2,7 @@
 Activity timeline: a private, local record of which app and window you had
 in front, sampled every few seconds. Window titles carry a lot of meaning
 (file names in VS Code, page titles in Chrome, chat names in WhatsApp), so
-Jarvis can answer:
+Zuvo can answer:
 
     "How long was I in VS Code today?"
     "What was I doing around 3pm yesterday?"
@@ -153,7 +153,7 @@ def sample_once() -> None:
     if not fg or not fg.name or fg.name.lower() in ("lockapp.exe",):
         return
     if fg.name.lower() == "electron.exe" and "screen-agent" in fg.exe.lower():
-        return  # Jarvis itself
+        return  # Zuvo itself
     record(fg.name, fg.title)
 
 

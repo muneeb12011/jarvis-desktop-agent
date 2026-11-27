@@ -14,7 +14,7 @@ import re
 
 import requests
 
-from . import config, memory, providers
+from . import config, keystore, memory, model_catalog, providers, user_profile
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ _ENV_KEYS = {
     "city": ("JARVIS_CITY", "HOME_CITY"),
 }
 
-# Every brain Jarvis can think with. `key_attr` is None for providers that need no key (local Ollama).
+# Every brain Zuvo can think with. `key_attr` is None for providers that need no key (local Ollama).
 # `base_editable` lets the user point the provider at their own endpoint (LM Studio, vLLM, a remote Ollama).
 PROVIDERS: list[dict] = [
     {
@@ -41,7 +41,7 @@ PROVIDERS: list[dict] = [
         "base_env": None,
         "base_editable": False,
         "key_url": "https://aistudio.google.com/apikey",
-        "note": "Free tier with daily limits. Jarvis rotates between Flash models when one runs out.",
+        "note": "Free tier with daily limits. Zuvo rotates between Flash models when one runs out.",
     },
     {
         "id": "groq",
@@ -51,12 +51,12 @@ PROVIDERS: list[dict] = [
         "key_env": "GROQ_API_KEY",
         "model_attr": "GROQ_MODEL",
         "model_env": "GROQ_MODEL",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-120b",
         "base_attr": "GROQ_BASE_URL",
         "base_env": "GROQ_BASE_URL",
         "base_editable": False,
         "key_url": "https://console.groq.com/keys",
-        "note": "Free tier and very fast. Choose a model that supports tool calling.",
+        "note": "Free tier and very fast. Every Groq model is on the free tier (with rate limits); paid plans just raise the limits.",
     },
     {
         "id": "openrouter",
@@ -72,6 +72,66 @@ PROVIDERS: list[dict] = [
         "base_editable": False,
         "key_url": "https://openrouter.ai/keys",
         "note": "One key, hundreds of models, some of them free. Paste any model id.",
+    },
+    {
+        "id": "cerebras",
+        "label": "Cerebras",
+        "free": True,
+        "key_attr": "CEREBRAS_API_KEY",
+        "key_env": "CEREBRAS_API_KEY",
+        "model_attr": "CEREBRAS_MODEL",
+        "model_env": "CEREBRAS_MODEL",
+        "default_model": "gpt-oss-120b",
+        "base_attr": "CEREBRAS_BASE_URL",
+        "base_env": "CEREBRAS_BASE_URL",
+        "base_editable": False,
+        "key_url": "https://cloud.cerebras.ai",
+        "note": "Free tier and extremely fast. Rate-limited per minute and per day.",
+    },
+    {
+        "id": "mistral",
+        "label": "Mistral",
+        "free": True,
+        "key_attr": "MISTRAL_API_KEY",
+        "key_env": "MISTRAL_API_KEY",
+        "model_attr": "MISTRAL_MODEL",
+        "model_env": "MISTRAL_MODEL",
+        "default_model": "mistral-medium-latest",
+        "base_attr": "MISTRAL_BASE_URL",
+        "base_env": "MISTRAL_BASE_URL",
+        "base_editable": False,
+        "key_url": "https://console.mistral.ai/api-keys",
+        "note": "Free Experiment plan covers most models (rate-limited); paid plans lift the limits.",
+    },
+    {
+        "id": "xai",
+        "label": "Grok (xAI)",
+        "free": False,
+        "key_attr": "XAI_API_KEY",
+        "key_env": "XAI_API_KEY",
+        "model_attr": "XAI_MODEL",
+        "model_env": "XAI_MODEL",
+        "default_model": "grok-4-fast",
+        "base_attr": "XAI_BASE_URL",
+        "base_env": "XAI_BASE_URL",
+        "base_editable": False,
+        "key_url": "https://console.x.ai",
+        "note": "xAI's Grok models. Needs a paid API key.",
+    },
+    {
+        "id": "together",
+        "label": "Together AI",
+        "free": False,
+        "key_attr": "TOGETHER_API_KEY",
+        "key_env": "TOGETHER_API_KEY",
+        "model_attr": "TOGETHER_MODEL",
+        "model_env": "TOGETHER_MODEL",
+        "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "base_attr": "TOGETHER_BASE_URL",
+        "base_env": "TOGETHER_BASE_URL",
+        "base_editable": False,
+        "key_url": "https://api.together.ai/settings/api-keys",
+        "note": "Open models (Llama, Qwen, DeepSeek), pay as you go. Some are free.",
     },
     {
         "id": "deepseek",
@@ -158,22 +218,37 @@ def state() -> dict:
         "user_name": config.USER_NAME,
         "user_title": config.USER_TITLE,
         "city": config.HOME_CITY,
+        "profile": user_profile.public(),
     }
 
 
 def write_env(updates: dict[str, str], path=None) -> None:
     """Set KEY=value lines in the .env file, keeping every other line and comment as it was."""
     path = path or config.ENV_FILE
+    updates = dict(updates)
+    if path == config.ENV_FILE and keystore.enabled():
+        # API keys go into the encrypted vault, never into .env as plain text.
+        vaulted = [k for k in updates if keystore.is_secret(k)]
+        for name in vaulted:
+            keystore.put(name, str(updates.pop(name)).strip())
+        # A stale plain-text copy left in .env would be moved back over the new key on the next start.
+        for name in vaulted:
+            updates[name] = None
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     remaining = dict(updates)
     out = []
     for line in lines:
         m = re.match(r"\s*([A-Z0-9_]+)\s*=", line)
-        if m and m.group(1) in remaining:
+        if m and m.group(1) in remaining and remaining[m.group(1)] is None:
+            remaining.pop(m.group(1))
+            out.append(f"# {m.group(1)} is stored encrypted in keys.vault (change it in Settings)")
+        elif m and m.group(1) in remaining:
             out.append(f"{m.group(1)}={remaining.pop(m.group(1))}")
         else:
             out.append(line)
-    out += [f"{k}={v}" for k, v in remaining.items()]
+    out += [f"{k}={v}" for k, v in remaining.items() if v is not None]
+    if not any(v is not None for v in updates.values()) and out == lines:
+        return
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
@@ -219,6 +294,8 @@ def save(values: dict, brain=None) -> dict:
             settings.update({k: str(values[k]) for k in ("user_title", "city", "user_name") if k in values})
     if values.get("gemini_key") and brain is not None:
         brain.reset()
+    if isinstance(values.get("profile"), dict):
+        user_profile.update(values["profile"])
     if values.get("done"):
         memory.kv_set("setup_done", "1")
     elif values.get("restart"):
@@ -299,47 +376,164 @@ def test_provider(pid: str, key: str = "", model: str = "", base: str = "") -> t
     """Check a key (or a local server) against the service it belongs to.
 
     Returns (ok, message, models). `models` is only filled for Ollama, to fill the model dropdown.
-    An empty key tests the key that is already saved.
+    An empty key tests the key that is already saved. `check_provider` has the full answer.
     """
+    r = check_provider(pid, key, model, base)
+    return r["ok"], r["message"], r["installed"]
+
+
+def _probe(pid: str, key: str, model: str, base: str) -> tuple[bool, str]:
+    """Ask the chosen model for one tiny reply. A key can list models and still fail to chat (no credit on
+    the account, or a model the key can't use), which is how a "working" key used to fail later.
+    Returns (ok, problem). Anything unclear counts as ok: this only reports problems it is sure about."""
+    if pid == "anthropic":
+        url = f"{providers._ANTHROPIC_API}/messages"
+        headers = {"x-api-key": key, "anthropic-version": providers._ANTHROPIC_VERSION}
+        payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "Say OK"}]}
+    else:
+        url = f"{base}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        payload = {"model": model, "messages": [{"role": "user", "content": "Say OK"}]}
+        if pid != "openai":  # newer OpenAI models reject max_tokens
+            payload["max_tokens"] = 8
+    try:
+        r = requests.post(url, json=payload, headers=headers, timeout=20)
+    except requests.RequestException:
+        return True, ""
+    text = getattr(r, "text", "") or ""
+    if r.status_code == 402 or (r.status_code >= 400 and providers._NO_CREDIT.search(text)):
+        return False, "credit"
+    if r.status_code in (400, 404) and providers._MODEL_GONE.search(text):
+        return False, "model"
+    if r.status_code in (401, 403):
+        return False, "key"
+    return True, ""
+
+
+def check_provider(pid: str, key: str = "", model: str = "", base: str = "") -> dict:
+    """Test a provider and load the models it offers.
+
+    Returns {"ok", "message", "installed" (Ollama names), "catalog": {"models", "live", "message"},
+    "model": the model to use (the one asked for, or a working replacement when that one is gone)}.
+    """
+    out = {"ok": False, "message": "", "installed": [], "catalog": _suggested(pid), "model": model}
+
+    def done(ok: bool, message: str) -> dict:
+        out["ok"], out["message"] = ok, message
+        return out
+
     spec = _BY_ID.get(pid)
     if not spec:
-        return False, "I don't know that provider.", []
+        return done(False, "I don't know that provider.")
     label = spec["label"]
+    model = (model or getattr(config, spec["model_attr"], "") or spec["default_model"]).strip()
+    out["model"] = model
     if pid == "ollama":
-        return _test_ollama(base or config.OLLAMA_HOST, model or config.OLLAMA_TEXT_MODEL)
+        ok, msg, names = _test_ollama(base or config.OLLAMA_HOST, model or config.OLLAMA_TEXT_MODEL)
+        out["installed"] = names
+        if names:
+            out["catalog"] = _live(pid, model_catalog.parse(pid, {"models": [{"name": n} for n in names]}), label)
+        return done(ok, msg)
 
     key = (key or "").strip() or getattr(config, spec["key_attr"], "")
-    if pid == "gemini":
-        return (*test_gemini_key(key), [])
-
     base = (base or (getattr(config, spec["base_attr"], "") if spec["base_attr"] else "")).rstrip("/")
+    if pid == "gemini":
+        ok, msg = test_gemini_key(key)
+        if ok:
+            rows = model_catalog.fetch(pid, key)
+            if rows:
+                out["catalog"] = _live(pid, rows, label)
+        return done(ok, msg)
+
     local = pid == "openai" and ("localhost" in base or "127.0.0.1" in base)
     if not key and not local:
-        return False, f"Paste your {label} key first.", []
+        return done(False, f"Paste your {label} key first.")
     if key and not _KEY_RE.fullmatch(key):
-        return False, f"That doesn't look like a {label} key. Copy it again from the provider's page.", []
+        return done(False, f"That doesn't look like a {label} key. Copy it again from the provider's page.")
     if base and not _BASE_RE.fullmatch(base):
-        return False, "That address doesn't look right. It should start with http:// or https://.", []
+        return done(False, "That address doesn't look right. It should start with http:// or https://.")
 
-    headers: dict[str, str] = {}
-    if pid == "anthropic":
-        url = f"{providers._ANTHROPIC_API}/models?limit=1"
-        headers = {"x-api-key": key, "anthropic-version": providers._ANTHROPIC_VERSION}
-    else:
+    rows: list[dict] = []
+    if pid == "openrouter":
         # OpenRouter's /models is public, so it can't tell a bad key from a good one; /auth/key can.
-        url = f"{base}/auth/key" if pid == "openrouter" else f"{base}/models"
-        if key:
-            headers = {"Authorization": f"Bearer {key}"}
-    resp, err = _get(url, headers)
+        listed, _ = _get(f"{base}/models")
+        if listed is not None and listed.status_code == 200:
+            rows = _parse(pid, listed, base)
+        resp, err = _get(f"{base}/auth/key", {"Authorization": f"Bearer {key}"})
+    else:
+        url, headers = model_catalog.list_request(pid, key, base)
+        resp, err = _get(url, headers)
     if resp is None:
-        return False, err, []
-    if resp.status_code == 200:
-        return True, "Key works.", []
+        return done(False, err)
     if resp.status_code in (401, 403):
-        return False, f"{label} rejected that key. Copy it again from the provider's page.", []
+        return done(False, f"{label} rejected that key. Copy it again from the provider's page.")
     if resp.status_code == 429:
-        return True, f"{label} accepted the key but is rate-limiting right now.", []
-    return False, f"{label} answered {resp.status_code}; try again in a minute.", []
+        return done(True, f"{label} accepted the key but is rate-limiting right now.")
+    if resp.status_code != 200:
+        return done(False, f"{label} answered {resp.status_code}; try again in a minute.")
+    if pid != "openrouter":
+        rows = _parse(pid, resp, base)
+    if rows:
+        out["catalog"] = _live(pid, rows, label)
+
+    note = ""
+    if rows and not model_catalog.has(rows, model):
+        swap = model_catalog.best(pid, rows)
+        note = f" '{model}' isn't offered to this key any more, so I picked {swap}."
+        model = out["model"] = swap
+    ok, problem = _probe(pid, key, model, base)
+    if not ok and problem == "credit":
+        where = "console.anthropic.com > Billing" if pid == "anthropic" else "the provider's billing page"
+        return done(False, f"{label} accepted the key, but the account has no credit for {model}. Add credit at {where}.")
+    if not ok and problem == "model":
+        swap = model_catalog.best(pid, [r for r in rows if r["id"] != model])
+        if not swap:
+            return done(False, f"{label} accepted the key but can't run '{model}'. Pick another model.")
+        note = f" '{model}' isn't available, so I picked {swap}."
+        model = out["model"] = swap
+    if not ok and problem == "key":
+        return done(False, f"{label} rejected that key. Copy it again from the provider's page.")
+    for r in out["catalog"]["models"] if ok else []:
+        if r["id"] == model:
+            r["checked"] = True  # answered a real test message with this key
+    return done(True, f"Key works with {model}.{note}" if model else "Key works.")
+
+
+def _parse(pid: str, resp, base: str) -> list[dict]:
+    try:
+        return model_catalog.parse(pid, resp.json(), base)
+    except ValueError:
+        return []
+
+
+def _live(pid: str, rows: list[dict], label: str) -> dict:
+    free = sum(r["tier"] == model_catalog.FREE for r in rows)
+    paid = len(rows) - free
+    parts = [f"{free} free" if free else "", f"{paid} paid" if paid else ""]
+    return {"models": rows, "live": True, "message": f"{' and '.join(p for p in parts if p)} models your key can use, live from {label}."}
+
+
+def catalog(pid: str, key: str = "", base: str = "") -> dict:
+    """The model picker's list for one provider: live when we can ask (a key is saved or given, the list is
+    public, or the server is local), otherwise the suggested list."""
+    spec = _BY_ID.get(pid)
+    if not spec:
+        return {"models": [], "live": False, "message": ""}
+    key = (key or "").strip() or (getattr(config, spec["key_attr"], "") if spec["key_attr"] else "")
+    base = (base or (getattr(config, spec["base_attr"], "") if spec["base_attr"] else "")).rstrip("/")
+    can_ask = bool(key) or pid in ("ollama", "openrouter") or (pid == "openai" and ("localhost" in base or "127.0.0.1" in base))
+    if can_ask and (not key or _KEY_RE.fullmatch(key)) and (not base or _BASE_RE.fullmatch(base)):
+        rows = model_catalog.fetch(pid, key if spec["key_attr"] else "", base)
+        if rows:
+            return _live(pid, rows, spec["label"])
+    return _suggested(pid)
+
+
+def _suggested(pid: str) -> dict:
+    hint = "Suggested models. Paste your key and press Test to load every model your key can use."
+    if pid == "ollama":
+        hint = "Suggested models. Start Ollama and press Test to list the ones installed on this PC."
+    return {"models": list(model_catalog.SUGGESTED.get(pid, [])), "live": False, "message": hint}
 
 
 def save_providers(values: dict, brain=None) -> dict:
@@ -389,13 +583,18 @@ def save_providers(values: dict, brain=None) -> dict:
             return fail("That address doesn't look right. It should start with http:// or https://.", pid)
 
     # Check every new key against its provider before touching anything.
+    swapped: list[str] = []
     for pid, key in keys.items():
         key = str(key).strip()
         if not key or not _BY_ID[pid]["key_attr"]:
             continue
-        ok, msg, _ = test_provider(pid, key, str(models.get(pid, "")).strip(), str(bases.get(pid, "")).strip())
-        if not ok:
-            return fail(msg, pid)
+        asked = str(models.get(pid, "")).strip()
+        res = check_provider(pid, key, asked, str(bases.get(pid, "")).strip())
+        if not res["ok"]:
+            return fail(res["message"], pid)
+        if res["model"] and res["model"] != asked and res["model"] != getattr(config, _BY_ID[pid]["model_attr"], ""):
+            models[pid] = res["model"]  # the saved model was retired: use the working one the check picked
+            swapped.append(f"{_BY_ID[pid]['label']} now uses {res['model']}")
 
     env_updates: dict[str, str] = {}
 
@@ -435,6 +634,8 @@ def save_providers(values: dict, brain=None) -> dict:
         brain.reset()
 
     message = "Saved."
+    if swapped:
+        message += " " + "; ".join(swapped) + "."
     keyless = [
         _BY_ID[p]["label"] for p in order if _BY_ID[p]["key_attr"] and not getattr(config, _BY_ID[p]["key_attr"], "")
     ]

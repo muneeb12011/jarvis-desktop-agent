@@ -7,12 +7,12 @@ Routines: automations you describe in plain English.
     "Check the PS5 page on daraz every 30 minutes and tell me when it says in stock."
     "Every hour, remind me to drink water."
 
-A routine = a trigger + an instruction. When the trigger fires, Jarvis runs the
+A routine = a trigger + an instruction. When the trigger fires, Zuvo runs the
 instruction as a background job (with the trigger details attached, e.g. which
 file arrived) and speaks the result if you asked it to.
 
 Triggers: time, interval, app_open, file_added, web_change, startup, manual.
-Manual routines run when you say their name ("Jarvis, start my day").
+Manual routines run when you say their name ("Zuvo, start my day").
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ def describe_trigger(r: dict) -> str:
         extra = f" mentions '{p['contains']}'" if p.get("contains") else " changes"
         return f"when {p.get('url')}{extra} (every {p.get('minutes', 30)} min)"
     if t == "startup":
-        return "when Jarvis starts"
+        return "when Zuvo starts"
     return "when you ask"
 
 
@@ -189,7 +189,7 @@ def mark_run(routine_id: int, when: float | None = None) -> None:
 
 
 def prompt_block() -> str:
-    """Listed in the system prompt so 'Jarvis, start my day' maps to run_routine."""
+    """Listed in the system prompt so 'Zuvo, start my day' maps to run_routine."""
     items = [r for r in all_routines() if r["enabled"]]
     if not items:
         return ""
@@ -210,7 +210,7 @@ def time_due(r: dict, now: dt.datetime) -> bool:
         return False
     if days not in ("daily", "weekdays", "weekends") and DAY_NAMES[wd] not in [d.strip()[:3] for d in days.split(",")]:
         return False
-    if not (target <= now <= target + dt.timedelta(minutes=60)):  # fire late if Jarvis started late, max 1h
+    if not (target <= now <= target + dt.timedelta(minutes=60)):  # fire late if Zuvo started late, max 1h
         return False
     last = r.get("last_run")
     return not last or dt.datetime.fromtimestamp(last) < target

@@ -30,3 +30,12 @@ rapidocr_onnxruntime==1.4.4; python_version < "3.13"
 
 # Meeting copilot: microphone + "what you hear" (WASAPI loopback) capture.
 pyaudiowpatch>=0.2.12; sys_platform == "win32"
+
+# Documents: better PDF text extraction (Jarvis falls back to its own reader without it).
+pypdf>=4.2
+
+# Phone app: push notifications (Web Push encryption and signing).
+cryptography>=42
+
+# Proof of work: the shadow browser rehearses web forms with nothing sent (uses the installed Edge, no download).
+playwright>=1.47

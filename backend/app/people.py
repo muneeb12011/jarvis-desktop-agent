@@ -2,7 +2,7 @@
 People & project memory.
 
 Flat facts ("likes tea") aren't enough for real life. This keeps a small
-profile per person and per project, a dated log of what you told Jarvis
+profile per person and per project, a dated log of what you told Zuvo
 about each, and commitments in both directions:
 
     "Hassan is our backend lead, he prefers Slack over email."

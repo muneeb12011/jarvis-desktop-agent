@@ -6,7 +6,7 @@ Rules these tools keep, so they are safe to use freely (and in work-without-aski
 - They never overwrite silently. A name clash gets "name (1)" unless the caller asks to replace one FILE,
   which asks you first and keeps the old file in the undo journal.
 - They refuse system locations: a drive's top level, your user folder itself, Windows, Program Files,
-  ProgramData and Jarvis's own data folder.
+  ProgramData and Zuvo's own data folder.
 - Every change is recorded in the undo journal ("undo that" puts it back).
 - Downloads go to a temporary .part file first, stop at a size limit, are never opened or run, and a
   program or script (.exe, .msi, .bat, .ps1 ...) always asks first, even in work-without-asking mode.
@@ -473,7 +473,7 @@ def _confirm_download(args: dict) -> str | None:
     if _ext(name) in DANGEROUS_EXTENSIONS:
         host = urllib.parse.urlparse(url).netloc or "the internet"
         return HardConfirm(
-            f'Download the program or script file "{safe_filename(name)}" from {host}? Jarvis will not run it.'
+            f'Download the program or script file "{safe_filename(name)}" from {host}? Zuvo will not run it.'
         )
     return None
 
@@ -493,7 +493,7 @@ def _header_filename(disposition: str) -> str:
     "Programs and scripts (.exe, .msi, .bat, .ps1 ...) always ask the user first.",
     {
         "url": {"type": "string"},
-        "destination": {"type": "string", "description": "Folder or full path. Default 'downloads'."},
+        "destination": {"type": "string", "description": "Folder or full path. Default: the downloads folder chosen in Settings > Save locations."},
         "filename": {"type": "string", "description": "Save as this name instead of the server's."},
         "max_mb": {"type": "integer", "description": "Size limit in MB (default 500)."},
     },
@@ -502,14 +502,16 @@ def _header_filename(disposition: str) -> str:
     confirm=_confirm_download,
     mutates=True,
 )
-def download_file(url: str, destination: str = "downloads", filename: str = "", max_mb: int = 500) -> ToolResult:
+def download_file(url: str, destination: str = "", filename: str = "", max_mb: int = 500) -> ToolResult:
     parsed = urllib.parse.urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return ToolResult("I can only download from http or https addresses.", ok=False)
     max_bytes = max(5, min(int(max_mb or 500), MAX_DOWNLOAD_MB)) * 1024 * 1024
     approved_program = _ext(filename or _name_from_url(url)) in DANGEROUS_EXTENSIONS  # the user saw this name
 
-    raw = destination.strip().strip('"') or "downloads"
+    from .. import save_places
+
+    raw = destination.strip().strip('"') or str(save_places.get("downloads"))
     dest = resolve_path(raw)
     explicit_file = (not dest.is_dir()) and bool(dest.suffix) and not raw.endswith(("/", "\\"))
     folder = dest.parent if explicit_file else dest
@@ -523,7 +525,7 @@ def download_file(url: str, destination: str = "downloads", filename: str = "", 
             parsed.geturl(),
             stream=True,
             timeout=(15, 30),
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Jarvis-desktop-assistant)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; Zuvo-desktop-assistant)"},
         ) as resp:
             if not resp.ok:
                 return ToolResult(f"The server answered {resp.status_code}, so nothing was downloaded.", ok=False)

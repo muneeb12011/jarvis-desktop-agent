@@ -1,14 +1,14 @@
 """
-Integration system - three ways to plug anything into Jarvis, no core edits:
+Integration system - three ways to plug anything into Zuvo, no core edits:
 
 1. MCP servers   (integrations.json -> "mcp_servers")
    Any Model Context Protocol server: GitHub, Notion, Slack, Google Drive,
    Spotify, Home Assistant, Postgres, Playwright... local (command) or
-   remote (url). Every tool the server exposes becomes a Jarvis tool.
+   remote (url). Every tool the server exposes becomes a Zuvo tool.
 
 2. HTTP actions  (integrations.json -> "http_actions")
    Any REST API or webhook, declared in JSON: Home Assistant, n8n, Zapier,
-   IFTTT, your own backend. {param} placeholders are filled by Jarvis.
+   IFTTT, your own backend. {param} placeholders are filled by Zuvo.
 
 3. Python plugins (backend/plugins/*.py)
    Write a function, decorate it with @tool, drop the file in. Full Python.
@@ -17,7 +17,7 @@ Secrets: write ${NAME} in integrations.json and put NAME=... in backend/.env,
 so tokens never live in the JSON file.
 
 Reload without restarting: Settings > Integrations > Reload, or say
-"Jarvis, reload integrations".
+"Zuvo, reload integrations".
 """
 
 from __future__ import annotations
@@ -250,6 +250,12 @@ def _load_plugin(path: Path) -> int:
 
 
 def shutdown() -> None:
+    try:
+        from .. import connectors
+
+        connectors.close_all()
+    except Exception:
+        pass
     for c in _clients.values():
         try:
             c.close()
@@ -294,6 +300,12 @@ def load() -> list[dict]:
         cfg = read_config()
     except ValueError as e:
         status.append({"name": "integrations.json", "kind": "config", "status": "error", "tools": 0, "error": str(e)})
+        try:
+            from .. import connectors
+
+            status.extend(connectors.register_all())  # config error: connections still load
+        except Exception:
+            logger.exception("Connections failed to register")
         _status = status
         return status
 
@@ -333,6 +345,13 @@ def load() -> list[dict]:
                             "error": f"{type(e).__name__}: {e}"[:300],
                         }
                     )
+    try:
+        from .. import connectors
+
+        status.extend(connectors.register_all())
+    except Exception as e:  # a broken connection must never stop the rest loading
+        logger.exception("Connections failed to register")
+        status.append({"name": "connections", "kind": "connection", "status": "error", "tools": 0, "error": str(e)[:300]})
     _status = status
     return status
 

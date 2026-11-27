@@ -22,16 +22,18 @@ class Frame:
     original_size: tuple[int, int]
     offset: tuple[int, int]  # monitor's top-left in virtual-desktop pixels
     full: Image.Image | None = None  # unscaled capture, for OCR
+    target: object = None  # grounding.Target: the window the screenshot was taken for (set by the screen tools)
 
+    # The maths lives in grounding.py (the one owner of coordinate transforms).
     def to_screen(self, x: float, y: float) -> tuple[int, int]:
-        sx, sy = self.scaled_size
-        ox, oy = self.original_size
-        return int(self.offset[0] + x * ox / sx), int(self.offset[1] + y * oy / sy)
+        from . import grounding
+
+        return grounding.shot_to_physical(x, y, self.scaled_size, self.original_size, self.offset)
 
     def to_image(self, x: float, y: float) -> tuple[int, int]:
-        sx, sy = self.scaled_size
-        ox, oy = self.original_size
-        return int((x - self.offset[0]) * sx / ox), int((y - self.offset[1]) * sy / oy)
+        from . import grounding
+
+        return grounding.physical_to_shot(x, y, self.scaled_size, self.original_size, self.offset)
 
 
 def monitor_count() -> int:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import time
 
-from . import winapi
+from . import cliphistory, winapi
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ def grab_selection() -> dict:
     import pyperclip
 
     fg = winapi.foreground()
+    cliphistory.ignore(seconds=3)  # the selection we copy here isn't something the person copied
     try:
         previous = pyperclip.paste()
     except Exception:
@@ -94,6 +95,7 @@ def paste_back(hwnd: int, text: str) -> bool:
         previous = pyperclip.paste()
     except Exception:
         previous = ""
+    cliphistory.ignore(text, seconds=3)
     pyperclip.copy(text)
     if hwnd:
         winapi.focus(hwnd)

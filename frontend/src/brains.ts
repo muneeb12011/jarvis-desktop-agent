@@ -1,5 +1,6 @@
 /**
- * Settings > Brain: pick which AI Jarvis thinks with, paste and test keys, set the failover order.
+ * Settings > Brain: pick which AI Zuvo thinks with, paste and test keys, pick a model (free or paid,
+ * listed live from the provider), set the failover order.
  *
  * Loaded with a plain <script> tag BEFORE renderer.js, so like renderer.ts it must not contain top-level
  * import/export, and every top-level name starts with `brain` so nothing collides with the renderer.
@@ -25,6 +26,20 @@ interface BrainRow {
   base: string;
   base_editable: boolean;
   enabled: boolean;
+}
+
+interface BrainModel {
+  id: string;
+  label: string;
+  tier: "free" | "paid";
+  note: string;
+  checked?: boolean; // answered a real test message with this key
+}
+
+interface BrainCatalog {
+  models: BrainModel[];
+  live: boolean;
+  message: string;
 }
 
 interface BrainSetup {
@@ -54,6 +69,9 @@ const brainUi = {
   bases: {} as Record<string, string>,
   notes: {} as Record<string, BrainNote>,
   ollamaModels: [] as string[],
+  catalogs: {} as Record<string, BrainCatalog>, // model picker lists, live from each provider when possible
+  asked: {} as Record<string, boolean>, // a model list request is on its way
+  custom: {} as Record<string, boolean>, // typing a model id by hand instead of picking one
   open: "",
   removing: "",
   saving: false,
@@ -178,6 +196,82 @@ function brainField(row: BrainRow, field: "key" | "model" | "base", label: strin
   return wrap;
 }
 
+/** The model picker: the provider's models grouped Free / Paid, plus "type a model id" for anything else. */
+function brainModelPicker(row: BrainRow): HTMLElement {
+  const wrap = brainNode("div", "brainModelPick");
+  const cat = brainUi.catalogs[row.id];
+  const current = (brainUi.models[row.id] ?? "").trim() || row.model;
+  const models = cat?.models ?? [];
+  const known = models.some((m) => m.id === current);
+
+  if (brainUi.custom[row.id] || (!models.length && !brainUi.asked[row.id])) {
+    wrap.append(brainField(row, "model", "Model id"));
+    if (models.length) wrap.append(brainButton("Back to the list", "pickmodel", "ghost brainSmall"));
+    return wrap;
+  }
+
+  const label = brainNode("label", "field brainField");
+  label.append(brainNode("span", "", "Model"));
+  const select = brainNode("select");
+  select.dataset.field = "model-select";
+  select.setAttribute("aria-label", `${row.label} model`);
+  if (!models.length) {
+    const o = brainNode("option", "", "Loading models...");
+    o.value = current;
+    select.append(o);
+  }
+  if (current && !known && models.length) {
+    const g = brainNode("optgroup");
+    g.label = "Saved";
+    const o = brainNode("option", "", `${current} (not in this list)`);
+    o.value = current;
+    g.append(o);
+    select.append(g);
+  }
+  for (const [tier, title] of [
+    ["free", row.id === "ollama" ? "On this PC (free)" : "Free"],
+    ["paid", "Paid"],
+  ] as const) {
+    const items = models.filter((m) => m.tier === tier);
+    if (!items.length) continue;
+    const g = brainNode("optgroup");
+    g.label = title;
+    for (const m of items) {
+      const name = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
+      const tags = [m.note, m.checked ? "✓ tested with your key" : ""].filter(Boolean).join(" · ");
+      const o = brainNode("option", "", tags ? `${name} · ${tags}` : name);
+      o.value = m.id;
+      g.append(o);
+    }
+    select.append(g);
+  }
+  const other = brainNode("option", "", "Other: type a model id...");
+  other.value = "__custom";
+  select.append(other);
+  select.value = current || (models[0]?.id ?? "");
+  label.append(select);
+  wrap.append(label);
+
+  const foot = brainNode("div", "brainModelFoot");
+  foot.append(brainNode("span", "hint", cat?.message ?? "Asking for the model list..."));
+  foot.append(brainButton("Refresh list", "models", "ghost brainSmall"));
+  wrap.append(foot);
+  return wrap;
+}
+
+/** Ask the backend for this provider's models (live with the typed or saved key). */
+function brainAskModels(id: string, force = false) {
+  if (!force && (brainUi.catalogs[id]?.live || brainUi.asked[id])) return;
+  const row = brainUi.setup?.providers.find((r) => r.id === id);
+  if (!row) return;
+  brainUi.asked[id] = true;
+  hudAction("provider_models", {
+    provider: id,
+    key: (brainUi.keys[id] ?? "").trim(),
+    base: (brainUi.bases[id] ?? "").trim() || row.base,
+  });
+}
+
 function brainRowNode(row: BrainRow): HTMLLIElement {
   const enabled = brainUi.order.includes(row.id);
   const isOpen = brainUi.open === row.id;
@@ -216,7 +310,7 @@ function brainRowNode(row: BrainRow): HTMLLIElement {
     const body = brainNode("div", "brainBody");
     body.append(brainNode("p", "hint", row.note));
     if (row.needs_key) body.append(brainField(row, "key", "API key"));
-    body.append(brainField(row, "model", "Model"));
+    body.append(brainModelPicker(row));
     if (row.base_editable) body.append(brainField(row, "base", "Address"));
 
     const buttons = brainNode("div", "row");
@@ -300,7 +394,24 @@ function onProviderResult(m: {
   models?: string[];
   providers?: BrainRow[];
   order?: string[];
+  catalog?: BrainCatalog;
+  model?: string;
 }) {
+  if (m.kind === "models" || (m.kind === "test" && m.catalog)) {
+    const id = m.provider ?? "";
+    if (id && m.catalog) {
+      const had = brainUi.catalogs[id]?.live;
+      if (m.catalog.live || !had) brainUi.catalogs[id] = m.catalog;
+      brainUi.asked[id] = false;
+      const row = brainUi.setup?.providers.find((r) => r.id === id);
+      // The test found the saved model is gone and picked a working one: preselect it so Apply saves it.
+      if (row && m.kind === "test" && m.ok && m.model && m.model !== ((brainUi.models[id] ?? "").trim() || row.model)) {
+        brainUi.models[id] = m.model;
+      }
+      if (brainUi.open === id) brainRender();
+    }
+    if (m.kind === "models") return;
+  }
   if (m.kind === "test") {
     const id = m.provider ?? "";
     if (m.models && m.models.length) {
@@ -317,6 +428,7 @@ function onProviderResult(m: {
     brainUi.bases = {};
     brainUi.notes = {};
     brainUi.removing = "";
+    brainUi.custom = {};
     if (m.providers && m.order) renderBrainSetup({ providers: m.providers, order: m.order });
     brainSetMessage("good", m.message);
   } else {
@@ -374,6 +486,13 @@ function brainClick(act: string, id: string) {
   if (act !== "remove") brainUi.removing = "";
   if (act === "edit") {
     brainUi.open = brainUi.open === id ? "" : id;
+    if (brainUi.open) brainAskModels(id);
+    brainRender();
+  } else if (act === "models") {
+    brainAskModels(id, true);
+    brainRender();
+  } else if (act === "pickmodel") {
+    brainUi.custom[id] = false;
     brainRender();
   } else if (act === "up" || act === "down") {
     brainMove(id, act === "up" ? -1 : 1);
@@ -413,6 +532,16 @@ function brainApply() {
   hudAction("provider_save", { values: brainValues() });
 }
 
+// Layout for the model picker. Kept here (not style.css) so it travels with this file.
+const brainPickStyle = document.createElement("style");
+brainPickStyle.textContent = `
+  .brainModelPick select { width: 100%; }
+  .brainModelFoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 8px; }
+  .brainModelFoot .hint { margin: 0; font-size: 12px; }
+  button.brainSmall { padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+`;
+document.head.appendChild(brainPickStyle);
+
 const brainListEl = brainEl<HTMLUListElement>("brainList");
 brainListEl?.addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest("button[data-act]") as HTMLButtonElement | null;
@@ -423,6 +552,17 @@ brainListEl?.addEventListener("change", (e) => {
   const t = e.target as HTMLInputElement;
   const li = t.closest("li.brain") as HTMLLIElement | null;
   if (li && t.dataset.act === "toggle") brainToggle(li.dataset.id!, t.checked);
+  if (li && t.dataset.field === "model-select") {
+    const id = li.dataset.id!;
+    if (t.value === "__custom") {
+      brainUi.custom[id] = true;
+      brainRender();
+      li.ownerDocument.querySelector<HTMLInputElement>(`#brainList li[data-id="${id}"] input[data-field="model"]`)?.focus();
+      return;
+    }
+    brainUi.models[id] = t.value;
+    brainUpdateApply();
+  }
 });
 brainListEl?.addEventListener("input", (e) => {
   const t = e.target as HTMLInputElement;

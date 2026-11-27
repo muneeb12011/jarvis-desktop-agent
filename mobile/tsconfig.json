@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "outDir": "../backend/app/mobile_web",
+    "rootDir": "src",
+    "strict": true,
+    "skipLibCheck": true,
+    "removeComments": false,
+    "noEmitOnError": true
+  },
+  "include": ["src/**/*.ts"]
+}

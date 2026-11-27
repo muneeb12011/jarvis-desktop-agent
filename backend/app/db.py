@@ -1,5 +1,5 @@
 """
-Audit log: every request Jarvis handles and every tool it calls is written to
+Audit log: every request Zuvo handles and every tool it calls is written to
 agent_log.db, so any run can be replayed or debugged afterwards.
 """
 
@@ -70,17 +70,54 @@ def start_run(goal: str) -> int:
     return run_id
 
 
+_SECRET_ARG_TOOLS = ("type_text", "clipboard_write", "write_file")  # what you type can be a password
+
+
 def log_action(run_id: int, step: int, reasoning: str, action_type: str, action_json: str, result: str) -> None:
+    from .security import redact
+
+    if action_type in _SECRET_ARG_TOOLS:
+        try:
+            args = json.loads(action_json)
+            for k in ("text", "content"):
+                if isinstance(args.get(k), str):
+                    args[k] = f"[{len(args[k])} characters, not logged]"
+            action_json = json.dumps(args)
+        except (ValueError, AttributeError):
+            action_json = "{}"
     conn = get_conn()
     try:
         conn.execute(
             """INSERT INTO actions (run_id, step, reasoning, action_type, action_json, result, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (run_id, step, reasoning, action_type, action_json, result[:4000], time.time()),
+            (run_id, step, reasoning, action_type, redact(action_json)[:4000], redact(result[:4000]), time.time()),
         )
         conn.commit()
     finally:
         conn.close()
+
+
+KEEP_LOG_DAYS = 30
+MAX_LOG_ACTIONS = 50_000
+
+
+def prune(now: float | None = None) -> int:
+    """The audit log is for replaying recent runs, not a forever archive: drop what is older than a month (and
+    anything past the row cap), so agent_log.db can't grow without end. Returns rows removed."""
+    cutoff = (now or time.time()) - KEEP_LOG_DAYS * 86400
+    conn = get_conn()
+    try:
+        n = conn.execute("DELETE FROM actions WHERE created_at < ?", (cutoff,)).rowcount
+        n += conn.execute(
+            "DELETE FROM actions WHERE id NOT IN (SELECT id FROM actions ORDER BY id DESC LIMIT ?)", (MAX_LOG_ACTIONS,)
+        ).rowcount
+        n += conn.execute(
+            "DELETE FROM runs WHERE started_at < ? AND id NOT IN (SELECT DISTINCT run_id FROM actions)", (cutoff,)
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return n
 
 
 def end_run(run_id: int, status: str = "completed") -> None:
@@ -166,12 +203,12 @@ def get_job(job_id: str) -> dict | None:
 
 
 def mark_interrupted_jobs() -> int:
-    """Jobs that were queued or running when Jarvis last stopped did not finish; say so."""
+    """Jobs that were queued or running when Zuvo last stopped did not finish; say so."""
     conn = get_conn()
     try:
         cur = conn.execute(
             "UPDATE jobs SET status = 'interrupted', ended = ?, "
-            "result = CASE WHEN result = '' THEN 'Jarvis restarted before this finished.' ELSE result END "
+            "result = CASE WHEN result = '' THEN 'Zuvo restarted before this finished.' ELSE result END "
             "WHERE status IN ('queued', 'running')",
             (time.time(),),
         )

@@ -30,7 +30,7 @@ from typing import Any
 
 import requests
 
-from . import config
+from . import config, tracing
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ class AssistantTurn:
     raw: Any = None
     provider: str = ""
     model: str = ""
+    usage: dict = field(default_factory=dict)  # {"in": prompt tokens, "out": reply tokens} when the provider says
 
 
 @dataclass
@@ -65,6 +66,14 @@ class ProviderError(RuntimeError):
     """Non-recoverable for this request (bad key, bad request...)."""
 
 
+_BLOCK_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"}
+
+
+class ProviderBlocked(ProviderError):
+    """The provider's safety filter refused this conversation (usually page text it read). Another brain may answer,
+    and the same brain will answer the next request once that text is gone."""
+
+
 class ProviderUnavailable(ProviderError):
     """Rate-limited, overloaded or unreachable - try the next provider."""
 
@@ -75,6 +84,15 @@ class ProviderUnavailable(ProviderError):
 
 def _new_id() -> str:
     return "call_" + uuid.uuid4().hex[:12]
+
+
+def _usage(tokens_in: Any, tokens_out: Any) -> dict:
+    """Token counts as {"in", "out"}; a count the provider didn't send stays out (never guessed)."""
+    out = {}
+    for k, v in (("in", tokens_in), ("out", tokens_out)):
+        if isinstance(v, int | float) and v >= 0:
+            out[k] = int(v)
+    return out
 
 
 def _post(url: str, payload: dict, headers: dict | None = None, timeout: int | None = None) -> requests.Response:
@@ -97,6 +115,42 @@ def _retry_after_seconds(resp: requests.Response, default: float) -> float:
     if m:
         return float(m.group(1))
     return default
+
+
+def _image_type(b64: str) -> str:
+    """Media type from the first bytes. Claude refuses a PNG that is labelled JPEG (pasted pictures are PNG)."""
+    head = (b64 or "")[:16]
+    if head.startswith("iVBOR"):
+        return "image/png"
+    if head.startswith("R0lGOD"):
+        return "image/gif"
+    if head.startswith("UklGR"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+_MODEL_GONE = re.compile(r"model_not_found|does not exist|decommissioned|no longer supported|not_found_error|unknown model|invalid model", re.I)
+_NO_CREDIT = re.compile(r"credit balance|insufficient_quota|insufficient balance|billing|payment required|exceeded your current quota", re.I)
+
+
+def _heal_model(pid: str, label: str, current: str, key: str, base: str, attr: str) -> str:
+    """The saved model was retired or isn't on this key. Pick the best one the key can use, remember it, and
+    return it ("" if nothing better was found). This is what keeps Groq working when it retires a model."""
+    from . import model_catalog
+
+    rows = model_catalog.fetch(pid, key, base)
+    new = model_catalog.best(pid, [r for r in rows if r["id"] != current])
+    if not new:
+        return ""
+    logger.warning("%s model '%s' is gone; switching to '%s'", label, current, new)
+    setattr(config, attr, new)
+    try:
+        from . import onboarding
+
+        onboarding.write_env({attr: new})
+    except Exception as e:  # never let bookkeeping break a reply
+        logger.info("Couldn't save the new %s model: %s", label, e)
+    return new
 
 
 # ============================================================ Gemini
@@ -142,7 +196,7 @@ class GeminiProvider:
     """Gemini with automatic model rotation.
 
     The free tier has a separate *daily* quota per model. When the configured
-    model runs out (429 with a retry delay of hours), Jarvis moves to the next
+    model runs out (429 with a retry delay of hours), Zuvo moves to the next
     flash model the key can use instead of falling back to a slow local model.
     The candidate list is discovered from the API once per session.
     """
@@ -157,6 +211,7 @@ class GeminiProvider:
         self._dead: set[str] = set()
         self._no_thinking_cfg: set[str] = set()
         self._good: str | None = None
+        self._bench_loaded = False
 
     @property
     def configured(self) -> bool:
@@ -191,14 +246,49 @@ class GeminiProvider:
             logger.info("Gemini models in rotation: %s", ", ".join(self._candidates))
         return self._candidates
 
+    def _bench(self, model: str, seconds: float) -> None:
+        """Skip a model for a while, and remember that across restarts (a fresh start used to re-pay the timeout)."""
+        self._benched[model] = time.time() + seconds
+        try:
+            from . import memory
+
+            now = time.time()
+            # Remembered for at most 10 minutes across a restart, so a blip can't lock every model out for long.
+            keep = {m: min(t, now + 600) for m, t in self._benched.items() if t > now}
+            memory.kv_set("gemini_benched", json.dumps(keep))
+        except Exception:
+            pass
+
+    def _load_benched(self) -> None:
+        if self._bench_loaded:
+            return
+        self._bench_loaded = True
+        try:
+            from . import memory
+
+            saved = json.loads(memory.kv_get("gemini_benched", "{}") or "{}")
+        except Exception:
+            return
+        now = time.time()
+        for model, until in saved.items():
+            if isinstance(until, (int, float)) and until > now:
+                self._benched[model] = max(self._benched.get(model, 0), float(until))
+
     def _usable(self) -> list[str]:
+        self._load_benched()
         now = time.time()
         order = list(self.candidates())
         good = self._last_good()
         if good in order:  # sticky: start with the model that answered last time
             order.remove(good)
             order.insert(0, good)
-        return [m for m in order if m not in self._dead and self._benched.get(m, 0) <= now]
+        usable = [m for m in order if m not in self._dead and self._benched.get(m, 0) <= now]
+        if not usable:
+            # Everything is benched. Rather than refuse, try the one that comes back soonest.
+            alive = [m for m in order if m not in self._dead]
+            if alive:
+                usable = [min(alive, key=lambda m: self._benched.get(m, 0))]
+        return usable
 
     def _last_good(self) -> str | None:
         if self._good is None:
@@ -267,7 +357,14 @@ class GeminiProvider:
         ]
         headers = {"x-goog-api-key": config.GEMINI_API_KEY}
         last_error = "no Gemini model available"
-        for model in self._usable():
+        usable = self._usable()
+        for idx, model in enumerate(usable):
+            last_resort = idx == len(usable) - 1
+            timeout = (
+                config.LLM_TIMEOUT_SECONDS
+                if last_resort
+                else min(config.LLM_FAST_FAIL_SECONDS, config.LLM_TIMEOUT_SECONDS)
+            )
             payload: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": self._contents(messages, model),
@@ -281,11 +378,11 @@ class GeminiProvider:
             resp = None
             for attempt in range(3):
                 try:
-                    resp = _post(url, payload, headers)
+                    resp = _post(url, payload, headers, timeout=timeout)
                 except ProviderUnavailable as e:
                     if "timed out" not in str(e):
                         raise  # offline: no point trying other models
-                    self._benched[model] = time.time() + 1800
+                    self._bench(model, 1800)
                     last_error = f"{model} timed out"
                     logger.warning("Gemini %s timed out, rotating", model)
                     resp = None
@@ -298,11 +395,12 @@ class GeminiProvider:
                     wait = _retry_after_seconds(resp, 2.0 * (attempt + 1))
                     if wait > 35 or attempt == 2:
                         # Three quick 429s in a row usually means this model has no free quota for this key.
-                        self._benched[model] = time.time() + (max(wait, 30) if wait > 35 else 900)
+                        self._bench(model, max(wait, 30) if wait > 35 else 900)
                         last_error = f"{model} busy ({resp.status_code}, retry in {int(wait)}s)"
                         logger.warning("Gemini %s unavailable for %.0fs, rotating", model, wait)
                         resp = None
                         break
+                    tracing.note_retry(f"{model} {resp.status_code}")
                     time.sleep(wait)
                     continue
                 break
@@ -326,7 +424,12 @@ class GeminiProvider:
         candidates = data.get("candidates") or []
         if not candidates:
             reason = data.get("promptFeedback", {}).get("blockReason", "no candidates")
+            if reason != "no candidates":
+                raise ProviderBlocked(f"Gemini returned nothing ({reason})")
             raise ProviderError(f"Gemini returned nothing ({reason})")
+        finish = str(candidates[0].get("finishReason") or "")
+        if finish in _BLOCK_REASONS and not (candidates[0].get("content") or {}).get("parts"):
+            raise ProviderBlocked(f"Gemini returned nothing ({finish})")
         content = candidates[0].get("content") or {"role": "model", "parts": []}
         text_parts: list[str] = []
         calls: list[ToolCall] = []
@@ -337,8 +440,14 @@ class GeminiProvider:
             elif "text" in part and not part.get("thought"):
                 text_parts.append(part["text"])
         content.setdefault("role", "model")
+        meta = data.get("usageMetadata") or {}
         return AssistantTurn(
-            text="".join(text_parts).strip(), tool_calls=calls, raw=content, provider=self.name, model=model
+            text="".join(text_parts).strip(),
+            tool_calls=calls,
+            raw=content,
+            provider=self.name,
+            model=model,
+            usage=_usage(meta.get("promptTokenCount"), (meta.get("candidatesTokenCount") or 0) + (meta.get("thoughtsTokenCount") or 0) if meta else None),
         )
 
 
@@ -380,7 +489,7 @@ class OpenAIProvider:
                             "role": "user",
                             "content": [
                                 {"type": "text", "text": m.get("text") or "Screenshot:"},
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{m['image_b64']}"}},
+                                {"type": "image_url", "image_url": {"url": f"data:{_image_type(m['image_b64'])};base64,{m['image_b64']}"}},
                             ],
                         }
                     )
@@ -416,15 +525,33 @@ class OpenAIProvider:
             ]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         resp = _post(f"{self.base}/chat/completions", payload, headers)
+        if resp.status_code in (400, 404) and _MODEL_GONE.search(resp.text or ""):
+            healed = _heal_model(self.name, self.label, self.model, self.api_key, self.base, f"{self._prefix}_MODEL")
+            if not healed:
+                raise ProviderUnavailable(
+                    f"{self.label} model '{self.model}' isn't available. Pick another one in Settings > Brain.",
+                    cooldown=3600,
+                )
+            self.model = payload["model"] = healed
+            resp = _post(f"{self.base}/chat/completions", payload, headers)
+        if resp.status_code == 402 or (not resp.ok and _NO_CREDIT.search(resp.text or "")):
+            raise ProviderUnavailable(f"{self.label} says the account is out of credit: {resp.text[:200]}", cooldown=3600)
         if resp.status_code in (429, 500, 502, 503):
             raise ProviderUnavailable(
                 f"{self.label} busy ({resp.status_code})", cooldown=max(_retry_after_seconds(resp, 30), 15)
             )
         if resp.status_code in (401, 403):
             raise ProviderUnavailable(f"{self.label} rejected the API key: {resp.text[:200]}", cooldown=3600)
+        if resp.status_code == 413:
+            # Groq's free tier caps tokens per request; a long task with screenshots can go over it.
+            raise ProviderUnavailable(f"{self.label}: this request is too big for the plan's limit", cooldown=60)
+        if resp.status_code == 400 and "tool_use_failed" in (resp.text or ""):
+            raise ProviderUnavailable(f"{self.label} wrote a broken tool call", cooldown=5)
         if not resp.ok:
             raise ProviderError(f"{self.label} error {resp.status_code}: {resp.text[:400]}")
-        msg = resp.json()["choices"][0]["message"]
+        data = resp.json()
+        msg = data["choices"][0]["message"]
+        use = data.get("usage") or {}
         calls = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function", {})
@@ -434,7 +561,12 @@ class OpenAIProvider:
                 args = {}
             calls.append(ToolCall(id=tc.get("id") or _new_id(), name=fn.get("name", ""), args=args))
         return AssistantTurn(
-            text=(msg.get("content") or "").strip(), tool_calls=calls, raw=msg, provider=self.name, model=self.model
+            text=(msg.get("content") or "").strip(),
+            tool_calls=calls,
+            raw=msg,
+            provider=self.name,
+            model=data.get("model") or self.model,
+            usage=_usage(use.get("prompt_tokens"), use.get("completion_tokens")),
         )
 
 
@@ -462,6 +594,42 @@ class OpenRouterProvider(OpenAIProvider):
     name = "openrouter"
     label = "OpenRouter"
     _prefix = "OPENROUTER"
+    _default_vision = False
+
+
+class MistralProvider(OpenAIProvider):
+    """Mistral. The free "Experiment" plan covers most models, rate-limited."""
+
+    name = "mistral"
+    label = "Mistral"
+    _prefix = "MISTRAL"
+    _default_vision = False
+
+
+class CerebrasProvider(OpenAIProvider):
+    """Cerebras: free tier and extremely fast."""
+
+    name = "cerebras"
+    label = "Cerebras"
+    _prefix = "CEREBRAS"
+    _default_vision = False
+
+
+class XAIProvider(OpenAIProvider):
+    """xAI Grok (paid)."""
+
+    name = "xai"
+    label = "Grok (xAI)"
+    _prefix = "XAI"
+    _default_vision = False
+
+
+class TogetherProvider(OpenAIProvider):
+    """Together AI: open models, pay as you go."""
+
+    name = "together"
+    label = "Together AI"
+    _prefix = "TOGETHER"
     _default_vision = False
 
 
@@ -515,7 +683,7 @@ class AnthropicProvider:
                     blocks.append(
                         {
                             "type": "image",
-                            "source": {"type": "base64", "media_type": "image/jpeg", "data": m["image_b64"]},
+                            "source": {"type": "base64", "media_type": _image_type(m["image_b64"]), "data": m["image_b64"]},
                         }
                     )
                 if m.get("text"):
@@ -597,6 +765,15 @@ class AnthropicProvider:
             "content-type": "application/json",
         }
         resp = _post(f"{_ANTHROPIC_API}/messages", payload, headers)
+        if resp.status_code == 404 or (resp.status_code == 400 and _MODEL_GONE.search(resp.text or "")):
+            healed = _heal_model(self.name, self.label, self.model, config.ANTHROPIC_API_KEY, "", "ANTHROPIC_MODEL")
+            if not healed:
+                raise ProviderUnavailable(
+                    f"Claude model '{self.model}' isn't available for this key. Pick another one in Settings > Brain.",
+                    cooldown=3600,
+                )
+            self.model = payload["model"] = healed
+            resp = _post(f"{_ANTHROPIC_API}/messages", payload, headers)
         if resp.status_code in (429, 500, 502, 503, 529):
             raise ProviderUnavailable(
                 f"Claude busy ({resp.status_code})", cooldown=max(_retry_after_seconds(resp, 30), 15)
@@ -605,6 +782,11 @@ class AnthropicProvider:
             raise ProviderUnavailable(f"Claude rejected the API key: {resp.text[:200]}", cooldown=3600)
         if resp.status_code == 404:
             raise ProviderUnavailable(f"Claude model '{self.model}' not found for this key", cooldown=3600)
+        if resp.status_code == 402 or (resp.status_code == 400 and _NO_CREDIT.search(resp.text or "")):
+            raise ProviderUnavailable(
+                "Claude says this account has no credit left. Add credit at console.anthropic.com > Billing.",
+                cooldown=3600,
+            )
         if not resp.ok:
             raise ProviderError(f"Claude error {resp.status_code}: {resp.text[:400]}")
         return self._parse(resp.json())
@@ -628,12 +810,18 @@ class AnthropicProvider:
                 )
         if not content:
             raise ProviderError(f"Claude returned nothing (stop_reason: {data.get('stop_reason', 'unknown')})")
+        use = data.get("usage") or {}
         return AssistantTurn(
             text="".join(text_parts).strip(),
             tool_calls=calls,
             raw=content,
             provider=self.name,
             model=data.get("model") or self.model,
+            usage=_usage(
+                (use.get("input_tokens") or 0) + (use.get("cache_read_input_tokens") or 0) + (use.get("cache_creation_input_tokens") or 0)
+                if use else None,
+                use.get("output_tokens"),
+            ),
         )
 
 
@@ -751,7 +939,8 @@ class OllamaProvider:
             )
         if not resp.ok:
             raise ProviderError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
-        msg = resp.json().get("message", {})
+        data = resp.json()
+        msg = data.get("message", {})
         calls = [
             ToolCall(id=_new_id(), name=tc["function"]["name"], args=tc["function"].get("arguments") or {})
             for tc in msg.get("tool_calls") or []
@@ -761,7 +950,14 @@ class OllamaProvider:
             inline = _extract_inline_tool_call(text, {t.name for t in tools})
             if inline:
                 calls, text = [inline], ""
-        return AssistantTurn(text=text, tool_calls=calls, raw=msg, provider=self.name)
+        return AssistantTurn(
+            text=text,
+            tool_calls=calls,
+            raw=msg,
+            provider=self.name,
+            model=self.model,
+            usage=_usage(data.get("prompt_eval_count"), data.get("eval_count")),
+        )
 
 
 # ============================================================ router
@@ -773,11 +969,15 @@ _REGISTRY = {
     "deepseek": DeepSeekProvider,
     "groq": GroqProvider,
     "openrouter": OpenRouterProvider,
+    "mistral": MistralProvider,
+    "cerebras": CerebrasProvider,
+    "xai": XAIProvider,
+    "together": TogetherProvider,
     "ollama": OllamaProvider,
 }
 
 # Aliases people are likely to type in LLM_PROVIDERS.
-_ALIASES = {"claude": "anthropic", "gpt": "openai", "chatgpt": "openai", "google": "gemini", "local": "ollama"}
+_ALIASES = {"grok": "xai", "claude": "anthropic", "gpt": "openai", "chatgpt": "openai", "google": "gemini", "local": "ollama"}
 
 
 def _build(names: list[str]) -> list:
@@ -821,15 +1021,36 @@ class Brain:
     def complete(self, system: str, messages: list[dict], tools: list[ToolSpec]) -> AssistantTurn:
         candidates = self.available() or [p for p in self.providers if p.configured] or self.providers
         errors: list[str] = []
-        for provider in candidates:
+        blocked = False
+        for n, provider in enumerate(candidates):
+            if n:
+                tracing.note_retry(f"failover to {provider.name}")
             try:
-                turn = provider.complete(system, messages, tools)
+                with tracing.span(provider.name, "model_attempt", provider=provider.name, model=getattr(provider, "model", "")) as sp:
+                    turn = provider.complete(system, messages, tools)
+                    sp.set(model=turn.model or getattr(provider, "model", ""), tool_calls=len(turn.tool_calls), reply_chars=len(turn.text or ""))
+                    sp.usage(provider.name, turn.model or getattr(provider, "model", ""), turn.usage.get("in"), turn.usage.get("out"))
                 self.last_provider = provider.name
                 return turn
             except ProviderUnavailable as e:
                 logger.warning("%s unavailable: %s (benched %.0fs)", provider.name, e, e.cooldown)
                 self._benched_until[provider.name] = time.time() + e.cooldown
                 errors.append(f"{provider.name}: {e}")
+            except ProviderBlocked as e:
+                # A safety filter refused this conversation. Not the brain's fault: don't rest it, ask the next one.
+                logger.warning("%s refused the content: %s", provider.name, e)
+                errors.append(f"{provider.name}: {e}")
+                blocked = True
+            except ProviderError as e:
+                # A hard error from one brain (bad request, odd model) shouldn't end the task while another
+                # brain could answer. Rest it briefly and move on; the message still reaches the log.
+                logger.warning("%s failed: %s (benched 60s)", provider.name, e)
+                if len(candidates) == 1:
+                    raise
+                self._benched_until[provider.name] = time.time() + 60
+                errors.append(f"{provider.name}: {e}")
+        if blocked:
+            raise ProviderBlocked("Every AI provider refused this content. " + " | ".join(errors))
         raise ProviderError("No AI provider is available right now. " + " | ".join(errors))
 
     def status(self) -> list[dict]:
@@ -849,6 +1070,17 @@ class Brain:
 # ============================================================ vision helper
 
 
+def transcribe_image(image_b64: str, request: str = "") -> str:
+    """For brains without vision: read every value in a picture the person attached, exactly."""
+    prompt = (
+        "Transcribe everything visible in this picture exactly as written: every label, name, number, date, "
+        "symbol and unit, keeping the layout (tables as rows, forms as 'Label: value' lines). Do not correct, "
+        "summarise or guess. Write '?' for anything you cannot read. "
+        + (f"The person wants this for: {request}" if request else "")
+    )
+    return _vision_text(image_b64, "You transcribe pictures exactly.", prompt)
+
+
 def describe_image(image_b64: str, question: str) -> str:
     """For brains without vision: get a text description of a screenshot from
     whichever vision model is reachable (Gemini, Claude or OpenAI first, then local Ollama)."""
@@ -858,13 +1090,17 @@ def describe_image(image_b64: str, question: str) -> str:
         "(approximate x,y in image pixels). Only describe what is actually visible. "
         f"Focus on what's relevant to: {question}"
     )
+    return _vision_text(image_b64, "You describe screenshots.", prompt)
+
+
+def _vision_text(image_b64: str, system: str, prompt: str) -> str:
     for cls in (GeminiProvider, AnthropicProvider, OpenAIProvider):
         provider = cls()
         if not (provider.configured and provider.supports_vision):
             continue
         try:
             turn = provider.complete(
-                "You describe screenshots.", [{"role": "user", "text": prompt, "image_b64": image_b64}], []
+                system, [{"role": "user", "text": prompt, "image_b64": image_b64}], []
             )
             if turn.text:
                 return turn.text

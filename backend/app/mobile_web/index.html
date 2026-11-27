@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#07080a" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Zuvo" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Zuvo</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="favicon.png" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link rel="stylesheet" href="app.css" />
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Pairing: the first time this phone opens the app -->
+  <section id="pairView" class="pair" hidden>
+    <img class="pairLogo" src="icon-192.png" alt="" width="84" height="84" />
+    <h1>Pair with your PC</h1>
+    <p class="muted" id="pairLead">On your PC, open Zuvo &gt; Settings &gt; Phone and press <b>Pair a phone</b>. Scan the QR code with this phone's camera, or type the 6-digit code here.</p>
+    <form id="pairForm" class="card pairCard" autocomplete="off">
+      <label class="field"><span>Code</span>
+        <input id="pairCode" inputmode="numeric" maxlength="64" placeholder="6-digit code" autocomplete="one-time-code" />
+      </label>
+      <label class="field"><span>Name this phone</span>
+        <input id="pairName" maxlength="40" placeholder="My phone" />
+      </label>
+      <button class="btn wide" id="pairBtn" type="submit">Pair</button>
+      <p class="err" id="pairErr" role="alert" hidden></p>
+    </form>
+    <p class="hint">The code works once and expires after five minutes. This phone gets its own key, which you can remove from the PC at any time.</p>
+  </section>
+
+  <!-- The app -->
+  <main id="mainView" hidden>
+    <header class="top">
+      <div class="who">
+        <span class="orb" id="orb" aria-hidden="true"></span>
+        <div>
+          <div class="name" id="asstName">Zuvo</div>
+          <div class="status" id="statusLine">Connecting…</div>
+        </div>
+      </div>
+      <div class="topActions">
+        <span class="pill" id="linkPill" title="Connection">…</span>
+        <button class="iconBtn danger" id="stopBtn" type="button" hidden aria-label="Stop">■</button>
+      </div>
+    </header>
+    <div class="banner" id="banner" hidden></div>
+
+    <section class="tab" id="tab-chat" data-tab="chat">
+      <ul class="feed" id="feed" aria-live="polite"></ul>
+      <div class="live" id="live" hidden><span class="spinner"></span><span id="liveText">Working…</span></div>
+      <div class="chips" id="quick"></div>
+      <div class="attachments" id="attachments" hidden></div>
+      <form class="composer" id="composer">
+        <button class="iconBtn" id="attachBtn" type="button" aria-label="Add photos or files (zip a folder to send it)">＋</button>
+        <input type="file" id="fileInput" multiple hidden />
+        <textarea id="input" rows="1" maxlength="4000" placeholder="Ask Zuvo anything…" enterkeyhint="send"></textarea>
+        <button class="iconBtn send" id="sendBtn" type="submit" aria-label="Send">➤</button>
+      </form>
+      <div class="voiceRow">
+        <div class="segmented small" role="tablist" aria-label="Mode">
+          <button type="button" id="modeDo" class="on" aria-pressed="true">Do</button>
+          <button type="button" id="modeTalk" aria-pressed="false">Talk</button>
+        </div>
+        <button class="mic" id="micBtn" type="button" aria-label="Hold to talk"><span class="micIcon"></span><canvas id="micLevel" width="120" height="120"></canvas></button>
+        <button class="ghost small" id="speakBtn" type="button" aria-pressed="false">🔈 Speak</button>
+      </div>
+    </section>
+
+    <section class="tab" id="tab-tasks" data-tab="tasks" hidden>
+      <div class="card">
+        <h3>Hand off a big task</h3>
+        <p class="hint">A team of agents splits it up and works on it at the same time on your PC.</p>
+        <textarea id="teamGoal" rows="3" maxlength="6000" placeholder="e.g. Compare Notion, Obsidian and Logseq and draft a recommendation"></textarea>
+        <button class="btn wide" id="teamBtn" type="button">Start team</button>
+      </div>
+      <div class="card" id="deCard">
+        <h3>Data entry</h3>
+        <p class="hint">Send Zuvo the records (an Excel, CSV, PDF, photos of forms, or pasted rows) and say where they go. It checks every record, enters them on your PC, reads them back and tells you what didn't fit.</p>
+        <textarea id="deSource" rows="3" maxlength="20000" placeholder="Paste rows here, or attach the file below"></textarea>
+        <div class="row deAttachRow"><button class="ghost small" id="deAttach" type="button">＋ Attach file or photo</button><span class="hint" id="deFiles"></span></div>
+        <input id="deTarget" maxlength="300" placeholder="Put it in: e.g. D:/Sales/orders.xlsx, my Google Sheet 'Leads', or the form open in Chrome" />
+        <input id="deRequired" maxlength="300" placeholder="Must be filled (optional): e.g. Name, Phone, Amount" />
+        <label class="switch"><input type="checkbox" id="deSubmit" /><span>Submit forms without asking me</span></label>
+        <div class="row"><button class="ghost" id="deCheckBtn" type="button">Just check it</button><button class="btn" id="deBtn" type="button">Enter it</button></div>
+      </div>
+      <h3 class="sectionTitle">Teams</h3>
+      <ul class="list" id="teamList"><li class="empty">No teams yet.</li></ul>
+      <h3 class="sectionTitle">Background jobs</h3>
+      <ul class="list" id="jobList"><li class="empty">No jobs yet.</li></ul>
+      <h3 class="sectionTitle">Reminders</h3>
+      <ul class="list" id="reminderList"><li class="empty">Nothing scheduled.</li></ul>
+    </section>
+
+    <section class="tab" id="tab-screen" data-tab="screen" hidden>
+      <div class="screenWrap" id="screenWrap">
+        <img id="screenImg" alt="Your PC's screen" />
+        <div class="screenEmpty" id="screenEmpty">Loading your screen…</div>
+      </div>
+      <div class="screenBar">
+        <div class="segmented small" id="fpsSeg">
+          <button type="button" data-fps="0">Pause</button>
+          <button type="button" data-fps="1" class="on">1/s</button>
+          <button type="button" data-fps="3">3/s</button>
+        </div>
+        <div class="segmented small" id="qualSeg">
+          <button type="button" data-q="data">Saver</button>
+          <button type="button" data-q="std" class="on">Clear</button>
+          <button type="button" data-q="hd">Sharp</button>
+        </div>
+        <select id="monitorSel" hidden aria-label="Screen"></select>
+        <button class="ghost small" id="fullBtn" type="button" aria-label="Full screen">⛶</button>
+      </div>
+      <label class="switch"><input type="checkbox" id="agentShots" /><span>Show what Zuvo sees while it works</span></label>
+      <label class="switch"><input type="checkbox" id="ctlTap" /><span>Control mode: a tap on the screen clicks there</span></label>
+      <div class="card controls" id="ctlCard">
+        <h3>Desktop controls</h3>
+        <div class="ctlGrid" id="ctlButtons"></div>
+        <div class="ctlKeys" id="ctlKeys"></div>
+        <form class="composer ctlType" id="ctlTypeForm">
+          <input id="ctlTypeInput" maxlength="2000" placeholder="Type into the PC…" autocomplete="off" />
+          <button class="iconBtn send" type="submit" aria-label="Type">⌨</button>
+        </form>
+        <div class="row ctlSafety">
+          <button class="ghost" id="ctlLockPc" type="button">🔒 Lock PC</button>
+          <button class="ghost danger" id="ctlStopAll" type="button">⏹ Stop everything</button>
+        </div>
+        <button class="ghost wide" id="ctlLockJarvis" type="button">🛡 Lock Zuvo (only the PC can unlock)</button>
+        <p class="hint" id="ctlNote"></p>
+      </div>
+      <form class="composer" id="askScreen">
+        <input id="askScreenInput" maxlength="1000" placeholder="Ask about what's on the screen…" />
+        <button class="iconBtn send" type="submit" aria-label="Ask">➤</button>
+      </form>
+    </section>
+
+    <section class="tab" id="tab-more" data-tab="more" hidden>
+      <div class="segmented wide" id="moreSeg">
+        <button type="button" data-pane="memories" class="on">Memories</button>
+        <button type="button" data-pane="connections">Connections</button>
+        <button type="button" data-pane="phone">This phone</button>
+      </div>
+
+      <div class="pane" id="pane-memories">
+        <input id="memSearch" type="search" placeholder="Search what Zuvo remembers…" />
+        <div class="chips" id="memKinds"></div>
+        <ul class="list" id="memList"><li class="empty">Loading…</li></ul>
+        <form class="card" id="memAdd">
+          <h3>Teach Zuvo something</h3>
+          <textarea id="memText" rows="2" maxlength="300" placeholder="e.g. My sister's name is Sara"></textarea>
+          <div class="row">
+            <select id="memKind">
+              <option value="fact">Fact</option><option value="preference">Preference</option>
+              <option value="person">Person</option><option value="project">Project</option>
+            </select>
+            <button class="btn" type="submit">Remember</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="pane" id="pane-connections" hidden>
+        <p class="hint">Apps Zuvo works with through their real APIs. Add or change keys on the PC (Settings &gt; Connections).</p>
+        <ul class="list" id="connList"><li class="empty">Loading…</li></ul>
+      </div>
+
+      <div class="pane" id="pane-phone" hidden>
+        <div class="card">
+          <h3>Notifications</h3>
+          <p class="hint" id="pushHint">Get approvals, finished tasks and reminders even when the app is closed.</p>
+          <div class="row">
+            <button class="btn" id="pushBtn" type="button">Turn on</button>
+            <button class="ghost" id="pushTestBtn" type="button" hidden>Send a test</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Voice</h3>
+          <label class="switch"><input type="checkbox" id="optSpeak" /><span>Read Zuvo's replies out loud on this phone</span></label>
+          <label class="switch"><input type="checkbox" id="optAutoSend" checked /><span>Send what I say straight away</span></label>
+        </div>
+        <div class="card" id="installCard">
+          <h3>Install the app</h3>
+          <p class="hint" id="installHint"></p>
+          <button class="btn" id="installBtn" type="button" hidden>Install</button>
+        </div>
+        <div class="card">
+          <h3>This phone</h3>
+          <label class="field"><span>Name</span><input id="devName" maxlength="40" /></label>
+          <p class="hint" id="linkInfo"></p>
+          <div class="row wrap">
+            <button class="ghost" id="freshBtn" type="button">Fresh conversation</button>
+            <button class="ghost danger" id="unpairBtn" type="button">Unpair this phone</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <nav class="tabs" id="tabs">
+      <button type="button" data-tab="chat" class="on"><span class="ti">💬</span>Chat</button>
+      <button type="button" data-tab="tasks"><span class="ti">⚡</span>Tasks<span class="badge" id="taskBadge" hidden></span></button>
+      <button type="button" data-tab="screen"><span class="ti">🖥</span>Screen</button>
+      <button type="button" data-tab="more"><span class="ti">☰</span>More</button>
+    </nav>
+  </main>
+
+  <!-- Approvals float over everything -->
+  <div class="approvals" id="approvals" aria-live="assertive"></div>
+  <!-- "Zuvo needs you": stays until you answer it -->
+  <div class="urgent" id="urgent" role="alertdialog" aria-live="assertive" hidden>
+    <h4 id="urgentTitle">Zuvo needs you</h4>
+    <p id="urgentText"></p>
+    <div class="row"><button class="ghost" id="urgentScreen" type="button">See screen</button><button class="btn" id="urgentAck" type="button">I'm on it</button></div>
+  </div>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

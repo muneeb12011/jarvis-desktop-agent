@@ -1,4 +1,4 @@
-"""Tools to look at, and take back, what Jarvis has learned about how the user likes things done."""
+"""Tools to look at, and take back, what Zuvo has learned about how the user likes things done."""
 
 from __future__ import annotations
 

@@ -1,11 +1,11 @@
 """
-Long-term memory. db.py logs WHAT Jarvis did (for replay); this stores WHAT
+Long-term memory. db.py logs WHAT Zuvo did (for replay); this stores WHAT
 JARVIS KNOWS: facts about you, every conversation turn (full-text searchable),
 reminders, notes, and a small key/value store for things like "last briefing".
 
-Plain SQLite with FTS5 - no vector DB, no extra dependency. At personal scale
-keyword search over your own history is fast and good enough, and the
-interface is small enough to swap for embeddings later.
+Plain SQLite with FTS5 - no vector DB, no extra dependency. The facts API
+below is a thin wrapper over memories.py, the long-term memory store
+(hybrid local retrieval, dedupe, updates, consolidation).
 """
 
 from __future__ import annotations
@@ -96,53 +96,32 @@ def get_conn() -> sqlite3.Connection:
 
 
 def add_fact(content: str, source: str = "inferred") -> int:
-    content = content.strip()
-    conn = get_conn()
-    try:
-        existing = conn.execute("SELECT id FROM facts WHERE lower(content) = lower(?)", (content,)).fetchone()
-        if existing:
-            return int(existing[0])
-        cur = conn.execute(
-            "INSERT INTO facts (content, source, created_at) VALUES (?, ?, ?)",
-            (content, source, time.time()),
-        )
-        conn.commit()
-        return int(cur.lastrowid or 0)
-    finally:
-        conn.close()
+    """Kept for older callers: a fact now goes into the long-term memory store (memories.py), which dedupes it,
+    updates a changed value and refuses secrets. Returns its id (0 if it was refused)."""
+    from . import memories
+
+    saved = memories.remember(content, source=source if source in memories.SOURCES else "said")
+    return int(saved.id or 0)
 
 
 def get_facts(limit: int = 40) -> list[str]:
-    conn = get_conn()
-    try:
-        rows = conn.execute("SELECT content FROM facts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    finally:
-        conn.close()
-    return [r[0] for r in reversed(rows)]
+    """The most important things Zuvo knows about the user (pinned first, then strongest)."""
+    from . import memories
+
+    return memories.facts(limit)
 
 
 def list_facts_with_ids(limit: int = 100) -> list[tuple[int, str]]:
-    conn = get_conn()
-    try:
-        rows = conn.execute("SELECT id, content FROM facts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    finally:
-        conn.close()
-    return [(int(r[0]), r[1]) for r in reversed(rows)]
+    from . import memories
+
+    return [(m["id"], m["text"]) for m in memories.list_all(limit=limit)["items"]]
 
 
 def forget_fact(query: str) -> list[str]:
-    """Delete facts whose text contains `query` (case-insensitive). Returns
-    what was removed."""
-    conn = get_conn()
-    try:
-        rows = conn.execute(
-            "SELECT id, content FROM facts WHERE lower(content) LIKE ?", (f"%{query.lower()}%",)
-        ).fetchall()
-        conn.executemany("DELETE FROM facts WHERE id = ?", [(r[0],) for r in rows])
-        conn.commit()
-    finally:
-        conn.close()
-    return [r[1] for r in rows]
+    """Delete memories whose text contains `query` (case-insensitive), or with that id. Returns what was removed."""
+    from . import memories
+
+    return memories.forget(query, fuzzy=False)
 
 
 # ---------------- conversation ----------------
@@ -175,7 +154,7 @@ def get_recent_conversation(limit: int = 20) -> list[dict]:
 
 
 def search_conversation(query: str, limit: int = 8) -> list[dict]:
-    """Full-text search over everything you've ever said to Jarvis."""
+    """Full-text search over everything you've ever said to Zuvo."""
     words = re.findall(r"\w+", query.lower())
     if not words:
         return []
@@ -203,14 +182,16 @@ def search_conversation(query: str, limit: int = 8) -> list[dict]:
     ]
 
 
-def build_context_block() -> str:
-    """Text block of what Jarvis remembers, for injection into prompts."""
-    facts = get_facts()
+def build_context_block(request: str = "") -> str:
+    """Text block of what Zuvo remembers, for injection into prompts: the long-term memories that matter for
+    this request (memories.prompt_block) and the last few turns from earlier sessions."""
+    from . import memories
+
     convo = get_recent_conversation(limit=10)
     lines: list[str] = []
-    if facts:
-        lines.append("KNOWN FACTS ABOUT THE USER:")
-        lines.extend(f"- {f}" for f in facts)
+    block = memories.prompt_block(request)
+    if block:
+        lines.append(block)
     if convo:
         lines.append("\nRECENT CONVERSATION (previous sessions):")
         lines.extend(f"- {c['role']}: {c['content'][:300]}" for c in convo)

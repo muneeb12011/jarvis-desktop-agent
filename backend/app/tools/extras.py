@@ -1,6 +1,6 @@
 """
 Everyday extras: timers, the daily briefing, news, saving screenshots, and
-changing Jarvis's own settings by voice ("Jarvis, speak a bit faster").
+changing Zuvo's own settings by voice ("Zuvo, speak a bit faster").
 """
 
 from __future__ import annotations
@@ -113,7 +113,7 @@ def daily_briefing() -> str:
 
 @tool(
     "save_screenshot",
-    "Save a screenshot of the screen to Pictures/Jarvis and return its path.",
+    "Save a screenshot of the screen to the screenshots folder (Settings > Save locations; Pictures/Jarvis by default) and return its path.",
     category="screen",
     ui_thread=True,
     mutates=True,
@@ -122,9 +122,9 @@ def save_screenshot() -> str:
     import mss
     from PIL import Image
 
-    from ..platform_utils import resolve_path
+    from .. import save_places
 
-    folder = resolve_path("pictures/Jarvis")
+    folder = save_places.get("screenshots")
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"screenshot-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
     with mss.mss() as sct:
@@ -141,13 +141,13 @@ def _confirm_settings(args: dict) -> str | None:
     so it always goes to the user, even in work-without-asking mode."""
     level = args.get("confirm_level")
     if level and _LEVEL_RANK.get(str(level), 0) < _LEVEL_RANK.get(config.CONFIRM_LEVEL, 1):
-        return HardConfirm(f"Lower the approval level to '{level}'? Jarvis will ask you less before acting.")
+        return HardConfirm(f"Lower the approval level to '{level}'? Zuvo will ask you less before acting.")
     return None
 
 
 @tool(
     "jarvis_settings",
-    "Change Jarvis's own settings: voice (one of the listed ids), speaking speed "
+    "Change Zuvo's own settings: voice (one of the listed ids), speaking speed "
     "(slower/normal/brisk/fast), confirmation level (strict/normal/off), how to address the user, home city, "
     "or whether to start with Windows. Call with no arguments to read the current settings. "
     "Lowering the confirmation level always asks the user. 'Work without asking' is NOT done with this: "
@@ -226,3 +226,38 @@ def reload_integrations() -> ToolResult:
     bad = [s["name"] for s in status if s["status"] == "error"]
     msg = f"Reloaded: {ok} connected" + (f", failed: {', '.join(bad)}" if bad else "")
     return ToolResult(msg, ui={"type": "integrations", "items": status})
+
+
+def _place_kinds() -> list[str]:
+    from .. import save_places
+
+    return list(save_places.PLACES)
+
+
+@tool(
+    "save_locations",
+    "See or change where Zuvo saves the files he makes: files (notes/reports he writes), downloads, screenshots, "
+    "meetings, exports, attachments (files from the phone). With kind and folder it changes that one place; "
+    "folder='default' puts it back. Without arguments it lists them.",
+    {
+        "kind": {"type": "string", "enum": ["files", "downloads", "screenshots", "meetings", "exports", "attachments"]},
+        "folder": {"type": "string", "description": "Full folder path, e.g. 'D:/Work/Jarvis', or 'default'"},
+    },
+    category="assistant",
+    mutates=True,
+)
+def save_locations(kind: str = "", folder: str = "") -> ToolResult:
+    from .. import save_places
+
+    if kind and folder:
+        try:
+            path = save_places.set_place(kind, folder)
+        except save_places.PlaceError as e:
+            return ToolResult(str(e), ok=False)
+        label = save_places.PLACES[kind][0]
+        return ToolResult(f"{label} now go to {path}.")
+    lines = ["Where I save things:"]
+    for p in save_places.listing():
+        lines.append(f"- {p['label']}: {p['path']}" + ("" if p["custom"] else " (default)"))
+    lines.append("Change any of them in Settings > Save locations, or tell me.")
+    return ToolResult("\n".join(lines))

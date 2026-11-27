@@ -6,51 +6,61 @@ history, reminders, quick notes, and the visible task plan.
 from __future__ import annotations
 
 import datetime as dt
-import re
 
-from .. import memory
+from .. import memories, memory
 from . import ToolResult, tool
 
 
 @tool(
     "remember",
-    "Save a durable fact about the user (preferences, people, projects, routines). "
-    "Use whenever the user tells you something worth knowing next time.",
-    {"fact": {"type": "string", "description": "One self-contained sentence"}},
+    "Save a durable memory about the user (facts, preferences, people, projects). Use whenever the user tells you "
+    "something worth knowing next time. A newer value for the same thing replaces the old one.",
+    {
+        "fact": {
+            "type": "string",
+            "description": "One self-contained sentence, e.g. 'User's sister Sara lives in Dubai.'",
+        },
+        "kind": {"type": "string", "enum": ["fact", "preference", "person", "project"]},
+    },
     ["fact"],
     category="memory",
 )
-def remember(fact: str) -> str:
-    memory.add_fact(fact, source="conversation")
-    return f"Remembered: {fact}"
+def remember(fact: str, kind: str = "") -> str:
+    saved = memories.remember(fact, kind=kind, source="tool")
+    if saved.action == "refused":
+        return f"Not saved: {saved.reason}."
+    if saved.action == "updated":
+        return f"Updated memory #{saved.id}: {saved.text} (was: {saved.previous})"
+    if saved.action == "reinforced":
+        return f"Already knew that (memory #{saved.id}): {saved.text}"
+    return f"Remembered (#{saved.id}): {saved.text}"
 
 
 @tool(
     "forget",
-    "Delete remembered facts that contain the given text.",
+    "Delete remembered memories: by id ('12'), by words they contain, or the closest match.",
     {"text": {"type": "string"}},
     ["text"],
     category="memory",
 )
 def forget(text: str) -> str:
-    removed = memory.forget_fact(text)
+    removed = memories.forget(text)
     return ("Forgot: " + "; ".join(removed)) if removed else f"Nothing remembered matches '{text}'."
 
 
 @tool(
     "recall",
-    "Search everything remembered and every past conversation for a topic.",
+    "Search everything remembered (facts, preferences, people, projects, past tasks) and every past conversation.",
     {"query": {"type": "string"}},
     ["query"],
     category="memory",
 )
 def recall(query: str) -> str:
-    q = query.lower()
-    facts = [f for f in memory.get_facts(200) if any(w in f.lower() for w in re.findall(r"\w+", q))]
+    found = memories.search(query, limit=12, min_score=0.08)
     convo = memory.search_conversation(query)
     out = []
-    if facts:
-        out.append("FACTS:\n" + "\n".join(f"- {f}" for f in facts[:15]))
+    if found:
+        out.append("MEMORIES:\n" + "\n".join(f"- #{m['id']} [{m['kind']}, {m['when']}] {m['text']}" for m in found))
     if convo:
         out.append(
             "PAST CONVERSATION:\n" + "\n".join(f"- [{c['when']}] {c['role']}: {c['content'][:240]}" for c in convo)
@@ -81,7 +91,7 @@ def _parse_due(minutes_from_now: float | None, at: str | None) -> dt.datetime:
 
 @tool(
     "set_reminder",
-    "Set a reminder. Jarvis will speak it at the right time (even if the window is hidden).",
+    "Set a reminder. Zuvo will speak it at the right time (even if the window is hidden).",
     {
         "text": {"type": "string", "description": "What to remind about"},
         "minutes_from_now": {"type": "number"},

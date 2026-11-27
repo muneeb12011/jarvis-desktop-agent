@@ -211,11 +211,14 @@ def test_integration_rules_the_user_wrote_stay_hard():
     assert _mcp_confirm_rule("github", {"name": "list_issues"}, "auto") is None
 
 
-def test_level_off_is_still_the_users_explicit_never_ask():
+def test_level_off_skips_routine_asks_but_never_the_hard_ones():
+    # Approvals "off" behaves like "work without asking": the irreversible short list (shutting down, wiping,
+    # running code from the internet, posting from your accounts) still asks. Changed 2026-11-26 (hardening).
     monkey = pytest.MonkeyPatch()
     monkey.setattr(config, "CONFIRM_LEVEL", "off")
     try:
-        assert reason("power", action="shutdown") is None  # unchanged behaviour of the Settings switch
+        assert isinstance(reason("power", action="shutdown"), HardConfirm)
+        assert reason("clipboard_write", text="x") is None
     finally:
         monkey.undo()
 
@@ -269,7 +272,7 @@ def hud(monkeypatch):
     async def bcast(payload):
         broadcast.append(payload)
 
-    async def submit(text, voice=False):
+    async def submit(text, voice=False, images=None):
         submitted.append((text, voice))
 
     monkeypatch.setattr(main.hub, "send", send)

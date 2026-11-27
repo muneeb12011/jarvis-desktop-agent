@@ -1,10 +1,10 @@
 /**
- * Jarvis HUD renderer.
+ * Zuvo HUD renderer.
  *
  * Loaded with a plain <script> tag, so this file must not contain top-level
  * import/export (tsc would emit CommonJS `exports` and crash the page).
  *
- *   1. Reactor     animated core; reacts to your mic and Jarvis's voice
+ *   1. Reactor     animated core; reacts to your mic and Zuvo's voice
  *   2. Link        WebSocket to the backend with auto-reconnect
  *   3. Stream      conversation, live tool trace, screenshots, plan
  *   4. Telemetry   clock, weather, CPU/RAM/battery, timers and reminders
@@ -16,7 +16,7 @@
  */
 
 type HudState = "offline" | "idle" | "listening" | "thinking" | "speaking" | "executing" | "error";
-type Layout = "panel" | "mini";
+type Layout = "panel" | "mini" | "big";
 
 interface HudBridge {
   config(): Promise<{ token: string; backend: string }>;
@@ -35,6 +35,8 @@ interface HudBridge {
 // Named `bridge`, not `hud`: preload exposes a non-configurable global `hud`, and a
 // top-level `const hud` would throw "Identifier has already been declared".
 const bridge = (window as unknown as { hud: HudBridge }).hud;
+/** What he is called (set from the backend's JARVIS_NAME; see applyName). Declared early: setState reads it. */
+let assistantName = "Zuvo";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = {
@@ -74,6 +76,7 @@ const el = {
   optStartup: $<HTMLInputElement>("optStartup"),
   optTitle: $<HTMLInputElement>("optTitle"),
   optCity: $<HTMLInputElement>("optCity"),
+  optSttWords: $<HTMLInputElement>("optSttWords"),
   micLevel: $<HTMLElement>("micLevel"),
   micState: $<HTMLElement>("micState"),
   newSessionBtn: $<HTMLButtonElement>("newSessionBtn"),
@@ -152,9 +155,11 @@ const STATE_WORDS: Record<HudState, string> = {
 };
 
 function setState(next: HudState, caption?: string) {
+  const changed = next !== state;
   state = next;
+  if (changed) wakeFrame(); // an idle HUD sleeps between frames; react to the change straight away
   document.body.className = document.body.className.replace(/\bstate-\w+/g, "").trim() + ` state-${next}`;
-  el.stateWord.textContent = wakeEnabled && next === "idle" ? "Say “Jarvis”" : STATE_WORDS[next];
+  el.stateWord.textContent = wakeEnabled && next === "idle" ? `Say “${assistantName}”` : STATE_WORDS[next];
   if (caption !== undefined) el.caption.textContent = caption;
 }
 
@@ -170,108 +175,196 @@ async function setLayout(l: Layout) {
   await bridge.setLayout(l);
 }
 
+// The compact view while Zuvo works on your screen: which step it is on and for how long.
+const miniRun = { start: 0, steps: 0, timer: 0 };
+function miniMeta() {
+  const meta = document.getElementById("miniMeta");
+  if (!meta) return;
+  const secs = miniRun.start ? Math.floor((Date.now() - miniRun.start) / 1000) : 0;
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  meta.textContent = miniRun.steps ? `Step ${miniRun.steps} · ${clock}` : clock;
+}
+function miniBegin() {
+  if (miniRun.start) return;
+  miniRun.start = Date.now();
+  miniRun.steps = 0;
+  miniMeta();
+  miniRun.timer = window.setInterval(miniMeta, 1000);
+}
+function miniEnd() {
+  window.clearInterval(miniRun.timer);
+  miniRun.start = 0;
+  miniRun.timer = 0;
+}
+
 bridge.onLayout((l) => {
   layout = l;
   document.body.classList.toggle("layout-mini", l === "mini");
   document.body.classList.toggle("layout-panel", l === "panel");
+  document.body.classList.toggle("layout-big", l === "big");
+  const expand = document.getElementById("expandBtn");
+  expand?.setAttribute("aria-pressed", String(l === "big"));
+  expand?.setAttribute("title", l === "big" ? "Back to the small window" : "Big screen");
+  wakeFrame();
 });
 
-// ================================================================== 1. Reactor
+document.getElementById("expandBtn")?.addEventListener("click", () => void setLayout(layout === "big" ? "panel" : "big"));
 
-const levels = { mic: 0, voice: 0 };
+// ================================================================== 1. The bot (see stage.ts)
+
+const levels = { mic: 0, voice: 0, tone: 0.5 }; // tone: 0 = low, round sounds (oo) .. 1 = bright, wide sounds (ee)
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const COLORS: Record<HudState, [number, number, number]> = {
-  offline: [111, 138, 150],
-  idle: [92, 225, 230],
-  listening: [92, 225, 230],
-  thinking: [255, 181, 71],
-  speaking: [255, 181, 71],
-  executing: [255, 181, 71],
-  error: [255, 93, 93],
+  // Same meanings as the stylesheet tokens: accent = you / listening, warm = busy, danger = needs you.
+  offline: [116, 120, 111],
+  idle: [212, 255, 63],
+  listening: [212, 255, 63],
+  thinking: [255, 154, 60],
+  speaking: [255, 154, 60],
+  executing: [255, 154, 60],
+  error: [255, 92, 122],
 };
-const tint = { r: 92, g: 225, b: 230, energy: 0 };
+const tint = { r: 212, g: 255, b: 63, energy: 0 };
 
+/** The orb: a soft lit sphere that breathes when idle, swells with your voice or his, and is circled by a thin
+ *  orbit that only moves while Zuvo is thinking or working. Calm by default, so it reads as a product, not a demo. */
 function drawReactor(canvas: HTMLCanvasElement, t: number, compact: boolean) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const w = canvas.width;
+  const h = canvas.height;
   const c = w / 2;
-  ctx.clearRect(0, 0, w, w);
-  const rgb = (a: number) => `rgba(${tint.r | 0},${tint.g | 0},${tint.b | 0},${a})`;
-  const speed = { offline: 0.02, idle: 0.1, listening: 0.18, thinking: 0.9, speaking: 0.25, executing: 0.6, error: 0.05 }[state];
-  const spin = reduceMotion ? 0 : t * speed;
+  const cy = h / 2;
+  ctx.clearRect(0, 0, w, h);
+  const R = tint.r | 0, G = tint.g | 0, B = tint.b | 0;
+  const rgb = (a: number) => `rgba(${R},${G},${B},${a})`;
+  const deep = (a: number) => `rgba(${(R * 0.32) | 0},${(G * 0.32) | 0},${(B * 0.4) | 0},${a})`;
   const e = tint.energy;
+  const still = reduceMotion;
+  const busy = state === "thinking" || state === "executing";
+  const breath = still ? 0 : Math.sin(t * (state === "idle" ? 1.1 : 2.2)) * 0.012;
+  const r = Math.min(c, cy) * (0.42 + e * 0.07 + breath);
 
-  const ticks = compact ? 36 : 72;
-  const rOuter = c * 0.92;
-  ctx.lineCap = "round";
-  for (let i = 0; i < ticks; i++) {
-    const a = (i / ticks) * Math.PI * 2 + spin * 0.25;
-    const wobble = Math.sin(i * 1.7 + t * 6) * 0.5 + 0.5;
-    const len = c * (0.035 + e * 0.13 * wobble);
-    ctx.strokeStyle = rgb(0.25 + 0.55 * (i % 6 === 0 ? 1 : wobble * e + 0.2));
-    ctx.lineWidth = compact ? 2 : 2.4;
-    ctx.beginPath();
-    ctx.moveTo(c + Math.cos(a) * (rOuter - len), c + Math.sin(a) * (rOuter - len));
-    ctx.lineTo(c + Math.cos(a) * rOuter, c + Math.sin(a) * rOuter);
-    ctx.stroke();
-  }
-
-  const rMid = c * 0.7;
-  ctx.lineWidth = compact ? 4 : 6;
-  for (let k = 0; k < 3; k++) {
-    const start = -spin + (k * Math.PI * 2) / 3;
-    ctx.strokeStyle = rgb(0.8);
-    ctx.beginPath();
-    ctx.arc(c, c, rMid, start, start + Math.PI * (0.38 + (state === "thinking" ? 0.2 * Math.sin(t * 3) : 0)));
-    ctx.stroke();
-  }
-
-  const rIn = c * 0.52;
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = rgb(0.35);
+  // halo
+  const halo = ctx.createRadialGradient(c, cy, r * 0.6, c, cy, r * 2.1);
+  halo.addColorStop(0, rgb(0.2 + e * 0.25));
+  halo.addColorStop(1, rgb(0));
+  ctx.fillStyle = halo;
   ctx.beginPath();
-  ctx.arc(c, c, rIn, 0, Math.PI * 2);
-  ctx.stroke();
-  if (state === "executing" && !reduceMotion) {
-    const a = t * 2.4;
-    ctx.strokeStyle = rgb(0.9);
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(c, c, rIn, a, a + 0.6);
-    ctx.stroke();
-  }
-
-  const coreR = c * (0.28 + e * 0.1 + (state === "idle" && !reduceMotion ? Math.sin(t * 1.4) * 0.01 : 0));
-  const g = ctx.createRadialGradient(c, c, 0, c, c, coreR * 1.8);
-  g.addColorStop(0, "rgba(255,255,255,0.95)");
-  g.addColorStop(0.25, rgb(0.9));
-  g.addColorStop(0.6, rgb(0.25));
-  g.addColorStop(1, rgb(0));
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(c, c, coreR * 1.8, 0, Math.PI * 2);
+  ctx.arc(c, cy, r * 2.1, 0, Math.PI * 2);
   ctx.fill();
+
+  // orbit
+  const orbit = r * 1.42;
+  ctx.lineCap = "round";
+  ctx.lineWidth = compact ? 1.5 : 2;
+  ctx.strokeStyle = rgb(0.14);
+  ctx.beginPath();
+  ctx.arc(c, cy, orbit, 0, Math.PI * 2);
+  ctx.stroke();
+  if (busy || state === "speaking") {
+    const spin = still ? 0 : t * (state === "executing" ? 2.2 : state === "thinking" ? 1.6 : 0.7);
+    const len = Math.PI * (0.32 + (still ? 0 : 0.12 * Math.sin(t * 2.6)));
+    ctx.lineWidth = compact ? 2.5 : 3.2;
+    for (let k = 0; k < 2; k++) {
+      const a = spin + k * Math.PI;
+      ctx.strokeStyle = rgb(k ? 0.45 : 0.9);
+      ctx.beginPath();
+      ctx.arc(c, cy, orbit, a, a + len);
+      ctx.stroke();
+    }
+  }
+
+  // voice ripple
+  if ((state === "listening" || state === "speaking") && e > 0.04) {
+    ctx.lineWidth = compact ? 1.5 : 2;
+    ctx.strokeStyle = rgb(Math.min(0.55, e * 0.8));
+    ctx.beginPath();
+    ctx.arc(c, cy, r * (1.1 + e * 0.22), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // the sphere, lit from the upper left
+  const body = ctx.createRadialGradient(c - r * 0.35, cy - r * 0.4, r * 0.05, c, cy, r);
+  body.addColorStop(0, "rgba(255,255,255,0.95)");
+  body.addColorStop(0.28, rgb(0.98));
+  body.addColorStop(0.8, deep(1));
+  body.addColorStop(1, deep(0.95));
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(c, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // rim light
+  ctx.lineWidth = compact ? 1 : 1.5;
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.beginPath();
+  ctx.arc(c, cy, r - 0.5, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+/** Which picture the Work section shows. "classic" is the reactor; "characters" is the desk bot (see stage.ts). */
+let uiStyle: "classic" | "characters" = "classic";
+
+function drawCore(canvas: HTMLCanvasElement, t: number, compact: boolean) {
+  if (uiStyle === "characters") stageDrawBot(canvas, t, compact);
+  else drawReactor(canvas, t, compact);
+}
+
+function applyUiStyle(style?: string) {
+  uiStyle = style === "characters" ? "characters" : "classic";
+  document.body.classList.toggle("ui-characters", uiStyle === "characters");
+  const big = uiStyle === "characters" ? 400 : 520;
+  if (el.reactor.height !== big) el.reactor.height = big;
+}
+
+// Frame pacing. While Zuvo is listening, speaking, thinking or working, the orb/bot draws on every screen refresh,
+// so it is as smooth as the display allows (60, 90, 120 Hz...). Idle it is capped at about 60 a second. Nothing is
+// drawn while the window is hidden or minimised. Movement is eased against real time, so speed is the same at any rate.
+const frameClock = { last: 0, handle: 0, timer: 0, prev: 0 };
+
+function frameGap(): number {
+  if (state === "listening" || state === "speaking" || state === "thinking" || state === "executing") return 0;
+  return 16;
+}
+
+/** Ask for the next frame now (used when something changes and the HUD should react at once). */
+function wakeFrame() {
+  window.clearTimeout(frameClock.timer);
+  frameClock.timer = 0;
+  if (!frameClock.handle && !document.hidden) frameClock.handle = requestAnimationFrame(frame);
 }
 
 function frame(ms: number) {
-  const t = ms / 1000;
-  const target = COLORS[state];
-  tint.r += (target[0] - tint.r) * 0.08;
-  tint.g += (target[1] - tint.g) * 0.08;
-  tint.b += (target[2] - tint.b) * 0.08;
-  const live = state === "listening" ? levels.mic : state === "speaking" ? levels.voice : state === "thinking" ? 0.25 : 0.05;
-  tint.energy += (Math.min(1, live) - tint.energy) * 0.25;
-  if (layout === "panel") {
-    if (!document.body.classList.contains("settings-open")) drawReactor(el.reactor, t, false);
-    el.micLevel.style.width = `${Math.round(Math.min(1, levels.mic) * 100)}%`;
-  } else {
-    drawReactor(el.miniReactor, t, true);
+  frameClock.handle = 0;
+  if (document.hidden) return; // visibilitychange wakes it again
+  const gap = frameGap();
+  if (gap === 0 || ms - frameClock.last >= gap - 2) {
+    const dt = Math.min(0.1, frameClock.prev ? (ms - frameClock.prev) / 1000 : 0.016);
+    frameClock.prev = ms;
+    frameClock.last = ms;
+    const t = ms / 1000;
+    const target = COLORS[state];
+    const kc = 1 - Math.exp(-2.6 * dt); // colour settles in about a second
+    tint.r += (target[0] - tint.r) * kc;
+    tint.g += (target[1] - tint.g) * kc;
+    tint.b += (target[2] - tint.b) * kc;
+    const live = state === "listening" ? levels.mic : state === "speaking" ? levels.voice : state === "thinking" ? 0.25 : 0.05;
+    tint.energy += (Math.min(1, live) - tint.energy) * (1 - Math.exp(-9 * dt));
+    if (layout === "panel") {
+      if (!document.body.classList.contains("settings-open") && !document.body.classList.contains("talk-on")) drawCore(el.reactor, t, false);
+      el.micLevel.style.width = `${Math.round(Math.min(1, levels.mic) * 100)}%`;
+    } else {
+      drawCore(el.miniReactor, t, true);
+    }
   }
-  requestAnimationFrame(frame);
+  frameClock.handle = requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) wakeFrame();
+});
+wakeFrame();
 
 // ================================================================== 2. Link
 
@@ -353,11 +446,20 @@ function scrollDown() {
 function addMsg(kind: "you" | "jarvis" | "reminder" | "error" | "notice", text: string, faded = false) {
   const div = document.createElement("div");
   div.className = `msg ${kind}`;
+  div.dir = "auto"; // Urdu reads right to left, English left to right, in the same chat
   if (faded) div.style.opacity = "0.7";
   div.innerHTML = lightMarkdown(text);
   el.stream.appendChild(div);
-  while (el.stream.childElementCount > 160) el.stream.firstElementChild?.remove();
+  trimStream();
   scrollDown();
+}
+
+// The chat stream is the HUD's only ever-growing thing. Every row (message, tool trace, card, screenshot) counts
+// toward one cap, so a long autonomous run or a day of chatting can't grow the page's memory without end.
+const MAX_STREAM_ROWS = 160;
+function trimStream() {
+  while (el.stream.childElementCount > MAX_STREAM_ROWS) el.stream.firstElementChild?.remove();
+  for (const [id, row] of traces) if (!row.isConnected) traces.delete(id);
 }
 
 function describeArgs(name: string, args: Record<string, unknown>): string {
@@ -377,7 +479,10 @@ function addTrace(id: string, name: string, args: Record<string, unknown>) {
     `${escapeHtml(describeArgs(name, args))}<span class="detail"></span></span>`;
   el.stream.appendChild(row);
   traces.set(id, row);
+  trimStream();
   el.miniStep.textContent = `${label} ${describeArgs(name, args)}`.trim();
+  miniRun.steps++;
+  miniMeta();
   scrollDown();
 }
 
@@ -414,9 +519,10 @@ function addSight(b64: string) {
   fig.className = "sight";
   const img = new Image();
   img.src = `data:image/jpeg;base64,${b64}`;
-  img.alt = "What Jarvis saw";
+  img.alt = `What ${assistantName} saw`;
   fig.appendChild(img);
   el.stream.appendChild(fig);
+  trimStream();
   scrollDown();
 }
 
@@ -598,18 +704,39 @@ function ensurePlaybackGraph() {
   srcNode.connect(playAnalyser);
   playAnalyser.connect(playCtx.destination);
   const buf = new Uint8Array(playAnalyser.frequencyBinCount);
+  const freq = new Uint8Array(playAnalyser.frequencyBinCount);
+  let ticking = false;
   const tick = () => {
     if (playAnalyser && !player.paused) {
       playAnalyser.getByteTimeDomainData(buf);
       let sum = 0;
       for (const v of buf) sum += ((v - 128) / 128) ** 2;
       levels.voice = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+      // Where the sound's energy sits shapes the mouth: low = round (oo, oh), high = wide (ee, ss).
+      playAnalyser.getByteFrequencyData(freq);
+      let weighted = 0;
+      let total = 0;
+      for (let i = 2; i < 80; i++) {
+        weighted += i * freq[i];
+        total += freq[i];
+      }
+      const centroid = total > 0 ? weighted / total : 14;
+      levels.tone += (Math.max(0, Math.min(1, (centroid - 8) / 26)) - levels.tone) * 0.35;
     } else {
       levels.voice *= 0.85;
+      levels.tone += (0.5 - levels.tone) * 0.1;
     }
+    // Only keep measuring while something is playing, instead of spinning forever at 60 times a second.
+    if (!player.paused || levels.voice > 0.01) requestAnimationFrame(tick);
+    else ticking = false;
+  };
+  const start = () => {
+    if (ticking) return;
+    ticking = true;
     requestAnimationFrame(tick);
   };
-  tick();
+  player.addEventListener("play", start);
+  start();
 }
 
 function splitSentences(text: string): string[] {
@@ -624,7 +751,7 @@ function splitSentences(text: string): string[] {
   return out;
 }
 
-/** Speak `text`. `then` runs once Jarvis has finished talking (used for follow-up listening). */
+/** Speak `text`. `then` runs once Zuvo has finished talking (used for follow-up listening). */
 function speak(text: string, then?: () => void) {
   if (!speakReplies || !text.trim()) {
     then?.();
@@ -643,12 +770,18 @@ function stopSpeaking() {
   window.speechSynthesis?.cancel();
 }
 
+// Request traces (trace-ui.ts): the STT step's trace goes with the voice chat it produced, and a reply's speech
+// joins that reply's trace. Only well-formed ids are sent; the backend ignores anything else.
+const TRACE_ID_RE = /^[0-9a-f]{32}$/;
+let lastSttTrace = "";
+let lastReplyTrace = "";
+
 async function fetchTts(text: string, voice?: string, rate?: string): Promise<Blob | null> {
   try {
     const resp = await fetch(`${cfg.backend}/tts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Jarvis-Token": cfg.token },
-      body: JSON.stringify({ text, voice, rate }),
+      body: JSON.stringify({ text, voice, rate, trace_id: voice ? undefined : lastReplyTrace || undefined }),
     });
     if (!resp.ok) return null;
     const blob = await resp.blob();
@@ -709,8 +842,63 @@ function speakSystem(text: string): Promise<void> {
 
 // ================================================================== 7. Voice in
 
-const WAKE = /^\W*(?:(?:hey|hi|ok|okay|yo)\W+)?(?:jarvis|jarvas|jervis|javis|jarviss|jarvi)\b\W*/i;
-const STOP_WORDS = /^\W*(?:(?:jarvis\W+)?(?:stop|wait|hold on|enough|cancel|quiet|shut up|never ?mind|that'?s enough))\b/i;
+// What he is called. The wake word and the stop phrases are built from it (and from any spellings the speech
+// engine tends to write for it), so renaming him is one setting: JARVIS_NAME, plus JARVIS_WAKE_ALIASES.
+// Zuvo is the name now. The ways the speech engine tends to write it, plus the old name "Jarvis" (and its
+// mishearings), which keeps working as a wake word so old habits still wake it.
+const WAKE_ZUVO = ["zuvo", "zoovo", "zuvoh", "zuvu", "zuvo's", "zubo", "zuvoo", "zoovoo", "suvo", "zu vo", "zoo vo"];
+const WAKE_ZUVO_URDU = ["زوو", "زووو", "زیوو", "ذوو"]; // guesses at how Whisper writes it in Urdu: check on the PC
+const WAKE_JARVIS = ["jarvis", "jarvas", "jervis", "javis", "jarviss", "jarvi", "jaarvis"];
+const WAKE_JARVIS_URDU = ["جارویس", "جاروس", "جرویس", "جاروز", "جارویز"]; // how Whisper writes it when you speak Urdu
+// Words that mean "stop" in English, Urdu script and Roman Urdu. The short, ambiguous ones (بس / bas can start an
+// ordinary sentence: "bas yeh folder kholo") only count when they are the whole utterance.
+const STOP_STRONG = "stop|wait|hold on|enough|cancel|quiet|shut up|never ?mind|that'?s enough|رکو|رک جاؤ|رک جاو|ٹھہرو|ٹھہریں|روکو|بس کرو|ruko|ruk jao|thehro|bas karo";
+const STOP_WEAK = "بس|چھوڑو|خاموش|bas|chup";
+const NOT_WORD = "[^\\p{L}\\p{N}]"; // "not a letter or digit", in any script (\\W only understands English)
+let WAKE = buildWake(assistantName, []);
+let STOP_WORDS = buildStopWords(assistantName, []);
+
+function nameForms(name: string, aliases: string[]): string {
+  const lower = name.toLowerCase();
+  const forms = lower === "zuvo" || lower === "jarvis"
+    ? [...WAKE_ZUVO, ...WAKE_ZUVO_URDU, ...WAKE_JARVIS, ...WAKE_JARVIS_URDU]
+    : [name];
+  return [...forms, ...aliases].map((f) => f.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).filter(Boolean).join("|");
+}
+function buildWake(name: string, aliases: string[]): RegExp {
+  return new RegExp(
+    `^${NOT_WORD}*(?:(?:hey|hi|ok|okay|yo|hello|ارے|اے|سنو|ہیلو)${NOT_WORD}+)?(?:${nameForms(name, aliases)})(?![\\p{L}\\p{N}])${NOT_WORD}*`,
+    "iu",
+  );
+}
+function buildStopWords(name: string, aliases: string[]): RegExp {
+  const lead = `^${NOT_WORD}*(?:(?:${nameForms(name, aliases)})${NOT_WORD}+)?`;
+  return new RegExp(`${lead}(?:${STOP_STRONG})(?![\\p{L}\\p{N}])|${lead}(?:${STOP_WEAK})${NOT_WORD}*$`, "iu");
+}
+
+/** Use the name the backend was configured with, everywhere the HUD shows or listens for it. */
+let nameSwapped = false;
+function applyName(name?: string, aliases?: string[]) {
+  const next = (name || "Zuvo").trim();
+  assistantName = next;
+  WAKE = buildWake(next, aliases ?? []);
+  STOP_WORDS = buildStopWords(next, aliases ?? []);
+  if (next === "Zuvo" && !nameSwapped) return;
+  nameSwapped = true;
+  document.title = next;
+  const swap = (s: string) => s.replace(/Zuvo/g, next);
+  document.querySelectorAll<HTMLElement>("[title],[aria-label]").forEach((n) => {
+    for (const a of ["title", "aria-label"]) {
+      const v = n.getAttribute(a);
+      if (v && v.includes("Zuvo")) n.setAttribute(a, swap(v));
+    }
+  });
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+    if (t.nodeValue && t.nodeValue.includes("Zuvo")) t.nodeValue = swap(t.nodeValue);
+  }
+  setState(state);
+}
 
 type Ear = "off" | "wake" | "command";
 let ear: Ear = "off";
@@ -729,6 +917,15 @@ const vad = {
   preroll: [] as Float32Array[],
   chunks: [] as Float32Array[],
 };
+
+/** Tell the backend someone is talking, so a speech model that was unloaded to save memory is back by the time they finish. */
+let lastWarm = -1e9;
+function warmVoice() {
+  const now = performance.now();
+  if (now - lastWarm < 20000) return;
+  lastWarm = now;
+  send({ type: "action", name: "warm_voice", args: {} });
+}
 
 async function startMic(): Promise<boolean> {
   if (micCtx) return true;
@@ -779,10 +976,10 @@ function onAudio(buf: Float32Array) {
   for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
   const rms = Math.sqrt(sum / buf.length);
 
-  // While Jarvis talks, only a clearly louder voice counts (barge-in), so his own
+  // While Zuvo talks, only a clearly louder voice counts (barge-in), so his own
   // voice leaking from the speakers isn't mistaken for you.
   const talking = speaking || performance.now() < quietUntil;
-  if (talking && !(bargeIn && wakeEnabled)) {
+  if (talking && !(talkUi.on || (bargeIn && wakeEnabled))) {
     levels.mic *= 0.8;
     resetVad();
     return;
@@ -792,16 +989,24 @@ function onAudio(buf: Float32Array) {
   if (!talking) {
     vad.floor = vad.floor === 0 ? rms : rms < vad.floor ? vad.floor * 0.9 + rms * 0.1 : vad.floor * 0.997 + rms * 0.003;
   }
-  const threshold = talking ? Math.max(0.05, vad.floor * 6) : Math.max(0.012, vad.floor * 3.2);
+  // Talk mode listens all the time, so it needs a clearly close voice: far-off voices, a TV or a fan in the room
+  // used to start replies and cut off running tasks.
+  const threshold = talking
+    ? Math.max(0.05, vad.floor * 6)
+    : talkUi.on
+      ? Math.max(0.022, vad.floor * 4.5)
+      : Math.max(0.012, vad.floor * 3.2);
   levels.mic = ear === "command" || vad.inSpeech ? Math.min(1, rms * 9) : Math.min(0.5, rms * 6);
 
   if (!vad.inSpeech) {
     vad.preroll.push(buf);
     if (vad.preroll.length > 6) vad.preroll.shift();
     vad.loudFrames = rms > threshold ? vad.loudFrames + 1 : 0;
-    if (vad.loudFrames >= (talking ? 3 : 2)) {
+    if (vad.loudFrames >= (talking ? 3 : talkUi.on ? 3 : 2)) {
       vad.inSpeech = true;
+      warmVoice();
       vad.barge = talking;
+      if (talking && talkUi.on) talkDuck(true); // his voice drops the moment you start talking over him
       vad.chunks = [...vad.preroll];
       vad.preroll = [];
       vad.speechMs = 0;
@@ -815,12 +1020,14 @@ function onAudio(buf: Float32Array) {
   vad.speechMs += frameMs;
   vad.silenceMs = rms < threshold * 0.75 ? vad.silenceMs + frameMs : 0;
   const maxMs = ear === "command" ? 20000 : 8000;
-  if (vad.silenceMs > (ear === "command" ? 900 : 700) || vad.speechMs > maxMs) {
+  if (talkUi.on) talkWatchSilence(vad.chunks, vad.silenceMs, micCtx.sampleRate); // early transcription (talk-ui.ts)
+  const endMs = talkUi.on ? talkEndpointMs() : ear === "command" ? 900 : 700;
+  if (vad.silenceMs > endMs || vad.speechMs > maxMs) {
     const chunks = vad.chunks;
     const spoken = vad.speechMs - vad.silenceMs;
     const barge = vad.barge;
     resetVad();
-    if (spoken > 350) void transcribe(chunks, micCtx.sampleRate, barge ? "barge" : ear);
+    if (spoken > (talkUi.on ? 500 : 350)) void transcribe(chunks, micCtx.sampleRate, barge ? "barge" : ear);
   }
 }
 
@@ -850,13 +1057,20 @@ async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "bar
   sttInFlight++;
   let text = "";
   try {
-    const resp = await fetch(`${cfg.backend}/stt`, {
-      method: "POST",
-      headers: { "Content-Type": "audio/wav", "X-Jarvis-Token": cfg.token },
-      body: encodeWav(chunks, rate),
-    });
-    if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail ?? `HTTP ${resp.status}`);
-    text = ((await resp.json()).text ?? "").trim();
+    if (talkUi.on) {
+      // Talk mode: the words may already be transcribed from the pause (talk-ui.ts), and it uses the fast engine.
+      text = await (talkTakeEarly(chunks) ?? talkSttRequest(encodeWav(chunks, rate)));
+    } else {
+      const resp = await fetch(`${cfg.backend}/stt${mode === "command" ? "?mode=command" : ""}`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav", "X-Jarvis-Token": cfg.token },
+        body: encodeWav(chunks, rate),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail ?? `HTTP ${resp.status}`);
+      const heard = await resp.json();
+      text = (heard.text ?? "").trim();
+      if (mode === "command" || mode === "wake") lastSttTrace = TRACE_ID_RE.test(heard.trace_id || "") ? heard.trace_id : "";
+    }
   } catch (err) {
     if (mode === "command") addMsg("error", `Speech recognition failed: ${(err as Error).message}`);
   } finally {
@@ -864,7 +1078,14 @@ async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "bar
   }
 
   if (mode === "barge") {
-    // Only act if you actually addressed Jarvis or told him to stop.
+    if (talkUi.on) {
+      // In Talk mode anything you say over him is for him: cut him off and answer. Noise lets him carry on.
+      if (!text) { talkDuck(false); return; }
+      if (STOP_WORDS.test(text)) { talkInterrupt(); send({ type: "talk_stop" }); if (busy) send({ type: "stop" }); talkAfterReply(); return; }
+      talkSubmit(text);
+      return;
+    }
+    // Only act if you actually addressed Zuvo or told him to stop.
     if (!text) return;
     if (STOP_WORDS.test(text)) {
       stopSpeaking();
@@ -892,6 +1113,15 @@ async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "bar
     return;
   }
 
+  if (talkUi.on && text) {
+    if (busy && STOP_WORDS.test(text) && text.split(/\s+/).length <= 3) {
+      send({ type: "stop" }); // "stop" in Talk stops the running task too
+      setState("idle", "Stopped.");
+      return;
+    }
+    talkSubmit(text.replace(WAKE, "").trim() || text);
+    return;
+  }
   if (!text || !WAKE.test(text)) return;
   const command = text.replace(WAKE, "").trim();
   if (command.length > 2) {
@@ -937,7 +1167,7 @@ function endCommandWindow() {
   if (ear !== "command") return;
   ear = wakeEnabled ? "wake" : "off";
   el.micBtn.classList.remove("live");
-  if (ear === "off" && sttInFlight === 0) stopMic();
+  if (ear === "off" && sttInFlight === 0 && !talkUi.on) stopMic();
   if (state === "listening") setState(busy ? "thinking" : "idle", "");
 }
 
@@ -984,6 +1214,7 @@ function renderSettings(s: any) {
   el.optStartup.checked = Boolean(s.startup);
   if (document.activeElement !== el.optTitle) el.optTitle.value = s.user_title ?? "";
   if (document.activeElement !== el.optCity) el.optCity.value = s.city ?? "";
+  if (el.optSttWords && document.activeElement !== el.optSttWords) el.optSttWords.value = s.stt_words ?? "";
 }
 
 function openSettings() {
@@ -1018,6 +1249,7 @@ el.optBarge.addEventListener("change", () => { bargeIn = el.optBarge.checked; pr
 el.optStartup.addEventListener("change", () => send({ type: "settings", changes: { startup: el.optStartup.checked } }));
 el.optTitle.addEventListener("change", () => send({ type: "settings", changes: { user_title: el.optTitle.value } }));
 el.optCity.addEventListener("change", () => send({ type: "settings", changes: { city: el.optCity.value } }));
+el.optSttWords?.addEventListener("change", () => send({ type: "settings", changes: { stt_words: el.optSttWords.value } }));
 el.newSessionBtn.addEventListener("click", () => {
   send({ type: "new_session" });
   el.stream.innerHTML = "";
@@ -1055,7 +1287,7 @@ function hudAction(name: string, args: Record<string, unknown> = {}) {
 
 function renderRoutines(items: any[]) {
   if (!items.length) {
-    el.routineList.innerHTML = `<li class="empty">None yet. Try “Jarvis, every weekday at 9 brief me”.</li>`;
+    el.routineList.innerHTML = `<li class="empty">None yet. Try “${assistantName}, every weekday at 9 brief me”.</li>`;
     return;
   }
   el.routineList.innerHTML = items.map((r) =>
@@ -1108,6 +1340,8 @@ const ob = {
   name: $<HTMLInputElement>("obName"),
   city: $<HTMLInputElement>("obCity"),
   title: $<HTMLElement>("obTitle"),
+  titleOther: $<HTMLInputElement>("obTitleOther"),
+  titleOtherRow: $<HTMLElement>("obTitleOtherRow"),
   key: $<HTMLInputElement>("obKey"),
   keyState: $<HTMLElement>("obKeyState"),
   micLevel: $<HTMLElement>("obMicLevel"),
@@ -1127,15 +1361,31 @@ let obTitleChoice = "sir";
 let obHasKey = false;
 let obKeyChecked = false;
 
+const OB_TITLE_OTHER = "\u0000other";
+
 function obTitleOptions(): [string, string][] {
   const n = ob.name.value.trim().split(/\s+/)[0] || "";
-  return [["sir", "Sir"], ["ma'am", "Ma'am"], ...(n ? [[n, n] as [string, string]] : []), ["", "Nothing"]];
+  return [["sir", "Sir"], ["ma'am", "Ma'am"], ...(n ? [[n, n] as [string, string]] : []), ["", "Nothing"], [OB_TITLE_OTHER, "Other…"]];
 }
 
 function obRenderTitle() {
   const opts = obTitleOptions();
-  if (!opts.some(([v]) => v === obTitleChoice)) obTitleChoice = "sir";
-  segmented(ob.title, opts, obTitleChoice, (v) => { obTitleChoice = v; });
+  if (!opts.some(([v]) => v === obTitleChoice)) {
+    // A saved custom title ("boss") shows up as Other, filled in.
+    if (obTitleChoice) ob.titleOther.value = obTitleChoice;
+    obTitleChoice = obTitleChoice ? OB_TITLE_OTHER : "sir";
+  }
+  ob.titleOtherRow.hidden = obTitleChoice !== OB_TITLE_OTHER;
+  segmented(ob.title, opts, obTitleChoice, (v) => {
+    obTitleChoice = v;
+    ob.titleOtherRow.hidden = v !== OB_TITLE_OTHER;
+    if (v === OB_TITLE_OTHER) ob.titleOther.focus();
+  });
+}
+
+/** What Zuvo should call you: the chosen chip, or what you typed under Other. */
+function obTitleValue(): string {
+  return obTitleChoice === OB_TITLE_OTHER ? ob.titleOther.value.trim() : obTitleChoice;
 }
 
 function openOnboarding(state: any) {
@@ -1144,6 +1394,8 @@ function openOnboarding(state: any) {
   ob.name.value = state?.user_name ?? "";
   ob.city.value = state?.city ?? "";
   obTitleChoice = state?.user_title ?? "sir";
+  ob.titleOther.value = "";
+  profileWizardFill(state?.profile);
   obHasKey = Boolean(state?.has_key);
   obKeyChecked = obHasKey;
   ob.key.value = "";
@@ -1171,15 +1423,16 @@ function closeOnboarding() {
 }
 
 function obGo(step: number) {
-  obStep = Math.max(1, Math.min(4, step));
+  obStep = Math.max(1, Math.min(5, step));
   ob.steps.forEach((s) => (s.hidden = Number(s.dataset.step) !== obStep));
   ob.dots.forEach((d, i) => d.classList.toggle("on", i < obStep));
   ob.back.style.visibility = obStep === 1 ? "hidden" : "visible";
-  ob.skip.hidden = obStep !== 2;
-  ob.next.textContent = obStep === 4 ? "Finish" : obStep === 2 && ob.key.value.trim() && !obKeyChecked ? "Check key" : "Next";
+  ob.skip.hidden = obStep !== 2 && obStep !== 3;
+  ob.next.textContent = obStep === 5 ? "Finish" : obStep === 3 && ob.key.value.trim() && !obKeyChecked ? "Check key" : "Next";
   ob.next.disabled = false;
   if (obStep === 1) ob.name.focus();
-  if (obStep === 2) ob.key.focus();
+  if (obStep === 2) profileWizardFocus();
+  if (obStep === 3) ob.key.focus();
 }
 
 function obSave(values: Record<string, unknown>, step: string) {
@@ -1191,19 +1444,23 @@ ob.key.addEventListener("input", () => {
   obKeyChecked = false;
   ob.keyState.textContent = "";
   ob.keyState.className = "obState";
-  obGo(2);
+  obGo(3);
 });
 $<HTMLButtonElement>("obGetKey").addEventListener("click", () => bridge.openExternal("https://aistudio.google.com/apikey"));
 $<HTMLButtonElement>("rerunSetupBtn").addEventListener("click", () => {
   hudAction("setup_save", { values: { restart: true }, step: "restart" });
 });
 ob.back.addEventListener("click", () => obGo(obStep - 1));
-ob.skip.addEventListener("click", () => obGo(3));
+ob.skip.addEventListener("click", () => obGo(obStep + 1));
 ob.next.addEventListener("click", () => {
   if (obStep === 1) {
-    obSave({ user_name: ob.name.value.trim(), city: ob.city.value.trim(), user_title: obTitleChoice }, "who");
+    obSave({ user_name: ob.name.value.trim(), city: ob.city.value.trim(), user_title: obTitleValue() }, "who");
     obGo(2);
   } else if (obStep === 2) {
+    const profile = profileWizardValues();
+    if (profile) obSave({ profile }, "profile");
+    obGo(3);
+  } else if (obStep === 3) {
     const key = ob.key.value.trim();
     if (key && !obKeyChecked) {
       ob.next.disabled = true;
@@ -1217,18 +1474,18 @@ ob.next.addEventListener("click", () => {
       ob.keyState.textContent = "Without a key I can't think. Paste one, or skip and add it later in Setup.";
       return;
     }
-    obGo(3);
-  } else if (obStep === 3) {
-    if (ob.voice.value) send({ type: "settings", changes: { tts_voice: ob.voice.value } });
     obGo(4);
+  } else if (obStep === 4) {
+    if (ob.voice.value) send({ type: "settings", changes: { tts_voice: ob.voice.value } });
+    obGo(5);
   } else {
     hudAction("set_activity", { enabled: ob.activity.checked });
     hudAction("set_headsup", { enabled: ob.headsup.checked });
     send({ type: "settings", changes: { startup: ob.startup.checked } });
     obSave({ done: true }, "done");
     closeOnboarding();
-    const who = obTitleChoice || ob.name.value.trim().split(/\s+/)[0] || "";
-    const hello = `All set${who ? ", " + who : ""}. Say “Jarvis” or press Ctrl+Alt+J whenever you need me.`;
+    const who = obTitleValue() || ob.name.value.trim().split(/\s+/)[0] || "";
+    const hello = `All set${who ? ", " + who : ""}. Say “${assistantName}” or press Ctrl+Alt+J whenever you need me.`;
     addMsg("jarvis", hello);
     speak(hello);
   }
@@ -1244,7 +1501,7 @@ function onSetupResult(m: any) {
       ob.key.placeholder = `saved (${m.state?.key_hint ?? ""})`;
       ob.keyState.className = "obState good";
       ob.keyState.textContent = "Key works. I'm thinking with Gemini now.";
-      obGo(2);
+      obGo(3);
     } else {
       ob.keyState.className = "obState bad";
       ob.keyState.textContent = m.message;
@@ -1372,6 +1629,7 @@ function showMeetingSummary(m: any) {
     (actions.length ? `<button data-do="track" class="primary">Track action items</button>` : "") + `</div>`;
   card.dataset.id = String(m.id);
   el.stream.appendChild(card);
+  trimStream();
   scrollDown();
   bridge.notify("Meeting notes ready", m.title);
 }
@@ -1410,7 +1668,7 @@ function showHeadsup(m: any) {
   if (all.length > 4) all[0].remove();
   scrollDown();
   if (m.kind === "error") chime(523);
-  bridge.notify(HEADSUP_LABEL[m.kind] ?? "Jarvis", m.text);
+  bridge.notify(HEADSUP_LABEL[m.kind] ?? assistantName, m.text);
 }
 
 el.stream.addEventListener("click", (e) => {
@@ -1509,14 +1767,30 @@ const sentHistory: string[] = [];
 let historyIdx = -1;
 
 function submitText(text: string, voice: boolean) {
-  const clean = text.trim();
+  const images = voice ? [] : attachPeek();
+  const files = voice ? [] : attachPeekFiles();
+  let clean = text.trim();
+  if (!clean && files.length) clean = "Have a look at what I attached and tell me what it is.";
+  if (!clean && images.length) clean = "Read the attached picture and tell me what it says.";
   if (!clean) return;
-  if (!send({ type: "chat", text: clean, voice })) return;
+  if (talkUi.on && voice) {
+    talkSubmit(clean);
+    return;
+  }
+  const payload: Record<string, unknown> = { type: "chat", text: clean, voice };
+  if (voice && lastSttTrace) payload.trace_id = lastSttTrace;
+  lastSttTrace = "";
+  if (images.length) payload.images = images;
+  if (files.length) payload.files = files;
+  if (!send(payload)) return;
   sentHistory.push(clean);
   historyIdx = -1;
   lastRequestWasVoice = voice;
   closeSettings();
   addMsg("you", clean);
+  if (images.length) attachShowSent(images);
+  if (files.length) attachShowSentFiles(files);
+  if (images.length || files.length) attachClear();
   el.heard.textContent = voice ? `“${clean}”` : "";
   planEl = null;
   setBusy(true);
@@ -1524,18 +1798,28 @@ function submitText(text: string, voice: boolean) {
 }
 
 function handle(m: any) {
+  proofHandle(m); // proof cards, receipts and the speed page (proof-ui.ts)
+  traceHandle(m); // the Trace view and its alerts (trace-ui.ts)
   switch (m.type) {
     case "hello": {
+      applyName(m.name, m.wake_aliases);
+      applyUiStyle(m.ui);
       sttEngine = m.stt;
+      talkSetLanguage(m.language);
       const live = (m.brains as any[]).find((b) => b.configured && !b.benched_for);
       el.brainName.textContent = live ? live.model : "no model configured";
       if (m.settings) renderSettings(m.settings);
       if (m.integrations) renderIntegrations(m.integrations);
+      if (m.connections) renderConnections(m.connections);
       if (m.brain_setup) renderBrainSetup(m.brain_setup, m.brains);
       renderAutonomy(m.autonomy);
       renderLessons(m.lessons);
+      renderMemories(m.memories);
+      renderSkills(m.skills);
+      renderRecall(m.screen_recall);
       el.optActivity.checked = Boolean(m.activity);
       setMeeting(m.meeting ? "recording" : "idle", m.meeting?.title ?? "", m.meeting?.started ?? null);
+      renderProfile(m.profile ?? m.setup?.profile);
       if (m.setup && !m.setup.done) openOnboarding(m.setup);
       if (m.greeting && (!m.setup || m.setup.done)) {
         addMsg("jarvis", m.greeting);
@@ -1549,9 +1833,10 @@ function handle(m: any) {
     }
     case "state":
       if (m.state === "thinking") { setBusy(true); if (!speaking) setState("thinking", "Thinking"); }
-      else if (m.state === "executing") { setState("executing"); el.miniTitle.textContent = "Working"; void setLayout("mini"); }
+      else if (m.state === "executing") { setState("executing"); el.miniTitle.textContent = "Working on your screen"; miniBegin(); void setLayout("mini"); }
       else if (m.state === "idle") {
         setBusy(false);
+        miniEnd();
         void setLayout("panel");
         if (!speaking && state !== "listening") setState("idle");
       }
@@ -1584,6 +1869,7 @@ function handle(m: any) {
       closeConfirm(m.id);
       break;
     case "reply": {
+      lastReplyTrace = TRACE_ID_RE.test(m.trace_id || "") ? m.trace_id : "";
       addMsg(m.status === "error" ? "error" : "jarvis", m.text);
       el.caption.textContent = captionOf(m.text);
       el.heard.textContent = "";
@@ -1597,7 +1883,7 @@ function handle(m: any) {
     case "reminder":
       addMsg("reminder", m.text);
       bridge.show();
-      bridge.notify("Jarvis", m.text);
+      bridge.notify(assistantName, m.text);
       if (m.kind === "timer") { chime(988); setTimeout(() => chime(1318), 220); }
       speak(m.text);
       break;
@@ -1608,6 +1894,9 @@ function handle(m: any) {
       break;
     case "integrations":
       renderIntegrations(m.items ?? []);
+      break;
+    case "team":
+      renderTeam(m.team as TeamView);
       break;
     case "job":
       jobs.set(m.job.id, m.job);
@@ -1661,6 +1950,10 @@ function handle(m: any) {
       break;
     case "setup_result":
       onSetupResult(m);
+      if (m.state?.profile && m.step !== "restart") renderProfile(m.state.profile);
+      break;
+    case "profile":
+      renderProfile(m.profile);
       break;
     case "brain_setup": {
       renderBrainSetup({ providers: m.providers, order: m.order }, m.brains);
@@ -1668,6 +1961,12 @@ function handle(m: any) {
       if (live) el.brainName.textContent = live.model;
       break;
     }
+    case "connections":
+      renderConnections(m.items ?? []);
+      break;
+    case "connection_result":
+      onConnectionResult(m);
+      break;
     case "provider_result":
       onProviderResult(m);
       break;
@@ -1677,8 +1976,28 @@ function handle(m: any) {
     case "lessons":
       renderLessons(m.items);
       break;
+    case "skills":
+      renderSkills(m);
+      break;
+    case "screen_recall":
+      renderRecall(m);
+      break;
+    case "recall_results":
+      renderRecallResults(m);
+      break;
+    case "memories":
+      renderMemories(m);
+      break;
     case "headsup_state":
       renderHeadsupState(Boolean(m.enabled), m.muted ?? []);
+      break;
+    case "talk_state":
+    case "talk_chunk":
+    case "talk_audio":
+    case "language":
+    case "talk_done":
+    case "talk_error":
+      talkHandle(m);
       break;
     case "rejected":
       addMsg("error", m.reason);

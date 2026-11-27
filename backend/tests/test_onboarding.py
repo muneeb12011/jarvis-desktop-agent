@@ -18,6 +18,10 @@ def isolated(tmp_path, monkeypatch):
         "DEEPSEEK_API_KEY",
         "GROQ_API_KEY",
         "OPENROUTER_API_KEY",
+        "MISTRAL_API_KEY",
+        "CEREBRAS_API_KEY",
+        "XAI_API_KEY",
+        "TOGETHER_API_KEY",
         "USER_NAME",
         "USER_TITLE",
         "HOME_CITY",
@@ -116,6 +120,10 @@ def test_state_never_exposes_a_full_key_and_lists_enabled_first(monkeypatch):
         "anthropic",
         "openai",
         "ollama",
+        "mistral",
+        "cerebras",
+        "xai",
+        "together",
     }
 
 

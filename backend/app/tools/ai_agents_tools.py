@@ -3,7 +3,7 @@ Tools for the other AI tools on this PC: what are they doing, which one needs me
 nudge one of them.
 
 Reading is free. Acting on another agent is not: approving its prompt or typing into it are exactly the
-things a hostile web page would love Jarvis to do on its behalf, so both always ask, even in
+things a hostile web page would love Zuvo to do on its behalf, so both always ask, even in
 work-without-asking mode, and both refuse unless the right window really is in front and really is asking.
 These tools need the screen, so they run in the foreground assistant (background jobs can't use them).
 """
@@ -33,14 +33,14 @@ def _job_lines() -> list[str]:
             state = (
                 "paused" if j.get("paused") else "needs you (waiting for approval)" if j.get("waiting") else j["status"]
             )
-            out.append(f'[job:{j["id"]}] Jarvis background task "{j["title"]}" | {state} | {j["steps"]} steps{now}')
+            out.append(f'[job:{j["id"]}] Zuvo background task "{j["title"]}" | {state} | {j["steps"]} steps{now}')
     return out
 
 
 @tool(
     "ai_agents_overview",
     "List the AI tools running on this computer (Claude Code, Codex, Gemini CLI, Aider, Cursor, Windsurf, "
-    "ChatGPT/Claude/LM Studio apps, AI chats in a browser) plus Jarvis's own background tasks, and for each "
+    "ChatGPT/Claude/LM Studio apps, AI chats in a browser) plus Zuvo's own background tasks, and for each "
     "say what it looks like it's doing: working, needs the user (stopped on a question or approval), error, "
     "or idle. Use for 'what are my AI agents doing', 'is Claude Code stuck', 'does anything need me'. "
     "Then explain each one to the user in plain words.",
@@ -90,7 +90,7 @@ def ai_agent_detail(agent: str, lines: int = 30) -> ToolResult:
         if not j:
             return ToolResult(f"No background task '{agent}'.", ok=False)
         state = "paused" if j.get("paused") else "waiting for the user's approval" if j.get("waiting") else j["status"]
-        out = [f'Jarvis background task "{j["title"]}": {state}, {j["steps"]} steps.']
+        out = [f'Zuvo background task "{j["title"]}": {state}, {j["steps"]} steps.']
         if j.get("step"):
             out.append(f"Doing now: {j['step']}.")
         if j["activity"]:

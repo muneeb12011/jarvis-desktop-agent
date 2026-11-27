@@ -1,10 +1,11 @@
 {
   "name": "jarvis-hud",
   "version": "3.2.0",
-  "description": "Jarvis desktop HUD: voice, wake word, live agent trace",
+  "description": "Zuvo desktop HUD: voice, wake word, live agent trace",
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc && npm run copy-assets",
+    "build:mobile": "tsc -p ../mobile",
     "copy-assets": "node -e \"const fs=require('fs');fs.copyFileSync('src/index.html','dist/index.html');fs.copyFileSync('src/style.css','dist/style.css');\"",
     "start": "npm run build && electron .",
     "dev": "tsc -w",
@@ -15,16 +16,16 @@
     "electron-updater": "^6.6.2"
   },
   "devDependencies": {
-    "@types/node": "^22.7.0",
+    "@types/node": "^22.20.7",
     "electron": "^44.4.3",
-    "typescript": "^5.6.2",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "typescript": "^5.6.2"
   },
-  "productName": "Jarvis",
+  "productName": "Zuvo",
   "author": "Muneeb",
   "build": {
     "appId": "dev.muneeb.jarvis",
-    "productName": "Jarvis",
+    "productName": "Zuvo",
     "executableName": "Jarvis",
     "directories": {
       "output": "release",
@@ -40,6 +41,7 @@
         "to": "backend",
         "filter": [
           "app/**/*",
+          "evals/**/*",
           "plugins/*.py",
           "requirements.txt",
           "requirements-voice.txt",
@@ -72,14 +74,21 @@
       "icon": "../installer/icon.ico"
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "icon.ico",
+      "uninstallerIcon": "icon.ico",
+      "installerSidebar": "installerSidebar.bmp",
+      "uninstallerSidebar": "uninstallerSidebar.bmp",
+      "installerHeader": "installerHeader.bmp",
+      "installerHeaderIcon": "icon.ico",
       "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Jarvis",
+      "shortcutName": "Zuvo",
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
-      "artifactName": "Jarvis-Setup-${version}.exe"
+      "artifactName": "Zuvo-Setup-${version}.exe"
     }
   }
 }

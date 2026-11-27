@@ -365,7 +365,7 @@ def hud(monkeypatch):
     async def bcast(payload):
         broadcast.append(payload)
 
-    async def submit(text, voice=False):
+    async def submit(text, voice=False, images=None):
         submitted.append(text)
 
     brain = Brain("Put screenshots in D:\\Shots, not on the Desktop.")

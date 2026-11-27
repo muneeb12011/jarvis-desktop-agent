@@ -5,7 +5,7 @@
  *   %APPDATA%\Jarvis\             memory, logs, keys (.env), plugins, integrations (survives updates)
  *   <install dir>\resources\backend   the backend code shipped in the installer
  *
- * First launch shows a small window while bootstrap.ps1 downloads a private Python and Jarvis's
+ * First launch shows a small window while bootstrap.ps1 downloads a private Python and Zuvo's
  * packages; after an update it re-runs only if the requirements changed.
  */
 
@@ -15,6 +15,7 @@ import * as crypto from "crypto";
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
+import { buildSetupPage } from "./setup-page";
 
 export interface Runtime {
   backendDir: string;
@@ -70,31 +71,23 @@ function ensureToken(dataDir: string): string {
   return token;
 }
 
-const PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-  html,body{margin:0;height:100%;background:#08141d;color:#cfe3ea;font:14px "Segoe UI",sans-serif;overflow:hidden}
-  main{padding:26px 28px;display:flex;flex-direction:column;height:100%;box-sizing:border-box;-webkit-app-region:drag}
-  h1{margin:0 0 4px;font:600 20px "Bahnschrift","Segoe UI",sans-serif;letter-spacing:.04em;color:#5ce1e6}
-  p{margin:0;color:#6f8a96;line-height:1.45}
-  .bar{height:3px;margin:22px 0 10px;background:rgba(111,138,150,.25)}
-  .bar i{display:block;height:100%;width:4%;background:#5ce1e6;transition:width .4s}
-  #step{color:#cfe3ea}
-  #log{margin-top:auto;font:11px Consolas,monospace;color:#6f8a96;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .fail #step{color:#ff9d9d}.fail .bar i{background:#ff5d5d}
-</style></head><body><main>
-  <h1>JARVIS</h1><p>Getting ready for the first time. This downloads about 600 MB and takes a few minutes.</p>
-  <div class="bar"><i id="bar"></i></div><div id="step">Starting...</div><div id="log"></div>
-</main><script>
-  window.update=(s)=>{if(s.step!==undefined){document.getElementById('step').textContent=s.step;
-    document.getElementById('bar').style.width=Math.max(4,Math.round(100*s.n/s.total))+'%'}
-    if(s.log)document.getElementById('log').textContent=s.log;if(s.fail)document.body.className='fail'};
-</script></body></html>`;
+/** The installing screen: the person, a step list and a progress bar (see setup-page.ts). */
+function setupPage(): string {
+  let stageJs = "";
+  try {
+    stageJs = fs.readFileSync(path.join(__dirname, "stage.js"), "utf8"); // the same drawing the app uses
+  } catch {
+    /* without it the page still works, just without the figure */
+  }
+  return buildSetupPage(stageJs);
+}
 
 function runBootstrap(p: ReturnType<typeof paths>, stamp: string): Promise<boolean> {
   const win = new BrowserWindow({
-    width: 460, height: 230, resizable: false, frame: false, center: true, show: true,
-    backgroundColor: "#08141d", alwaysOnTop: true, webPreferences: { contextIsolation: true },
+    width: 680, height: 440, resizable: false, frame: false, center: true, show: true,
+    backgroundColor: "#1c1612", alwaysOnTop: true, webPreferences: { contextIsolation: true },
   });
-  void win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(PAGE));
+  void win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(setupPage()));
   const push = (s: object) => { if (!win.isDestroyed()) void win.webContents.executeJavaScript(`update(${JSON.stringify(s)})`); };
 
   fs.mkdirSync(path.join(p.dataDir, "logs"), { recursive: true });
@@ -127,16 +120,16 @@ function runBootstrap(p: ReturnType<typeof paths>, stamp: string): Promise<boole
     ps.on("close", async (code) => {
       log.end();
       if (code === 0 && !failed) {
-        push({ n: 1, total: 1, step: "Ready." });
-        setTimeout(() => { if (!win.isDestroyed()) win.close(); }, 600);
+        push({ done: true });
+        setTimeout(() => { if (!win.isDestroyed()) win.close(); }, 1800); // long enough to see "All set."
         resolve(true);
         return;
       }
       await dialog.showMessageBox({
         type: "error",
-        title: "Jarvis couldn't finish setting up",
+        title: "Zuvo couldn't finish setting up",
         message: failed || `Setup stopped (code ${code}).`,
-        detail: `Starting Jarvis again retries the setup (the first run needs an internet connection). If it keeps failing, the full log is at:\n${path.join(p.dataDir, "logs", "install.log")}`,
+        detail: `Starting Zuvo again retries the setup (the first run needs an internet connection). If it keeps failing, the full log is at:\n${path.join(p.dataDir, "logs", "install.log")}`,
       });
       if (!win.isDestroyed()) win.close();
       resolve(false);
@@ -162,10 +155,26 @@ export async function ensureRuntime(): Promise<Runtime | null> {
   };
 }
 
+// Watchdog: if the backend dies on its own (a crash, a killed process, a bad update), start it again
+// instead of leaving the HUD stuck on "Waiting for my backend". Restarts back off (2s, 4s, 8s ... 60s) and the
+// back-off resets once the backend has stayed up for two minutes, so a crash loop can't spin the CPU.
+let stopping = false;
+let restartTimer: NodeJS.Timeout | null = null;
+let recentCrashes = 0;
+let lastStart = 0;
+
+export function backendRestartDelay(crashes: number): number {
+  return Math.min(60000, 2000 * 2 ** Math.max(0, crashes - 1));
+}
+
 export function startBackend(rt: Runtime): void {
+  stopping = false;
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
   fs.mkdirSync(path.join(rt.dataDir, "logs"), { recursive: true });
-  const out = fs.openSync(path.join(rt.dataDir, "logs", "console.log"), "w");
-  backend = spawn(
+  // Append, so the log of the crash that triggered a restart is still there to read.
+  const out = fs.openSync(path.join(rt.dataDir, "logs", "console.log"), recentCrashes ? "a" : "w");
+  lastStart = Date.now();
+  const proc = spawn(
     rt.python,
     ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log", "--log-level", "warning"],
     {
@@ -175,13 +184,24 @@ export function startBackend(rt: Runtime): void {
       env: { ...process.env, JARVIS_DATA_DIR: rt.dataDir, JARVIS_APP_EXE: process.execPath, PYTHONUTF8: "1" },
     },
   );
-  backend.on("exit", (code) => {
+  backend = proc;
+  proc.on("error", (err) => console.log(`[backend] could not start: ${err.message}`));
+  proc.on("exit", (code) => {
     console.log(`[backend] exited with ${code}`);
-    backend = null;
+    if (backend === proc) backend = null;
+    try { fs.closeSync(out); } catch { /* already closed */ }
+    if (stopping) return;
+    if (Date.now() - lastStart > 120000) recentCrashes = 0;
+    recentCrashes += 1;
+    const wait = backendRestartDelay(recentCrashes);
+    console.log(`[backend] restarting in ${Math.round(wait / 1000)}s (crash ${recentCrashes})`);
+    restartTimer = setTimeout(() => { restartTimer = null; if (!stopping) startBackend(rt); }, wait);
   });
 }
 
 export function stopBackend(): void {
+  stopping = true;
+  if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
   if (backend && !backend.killed) backend.kill();
   backend = null;
 }

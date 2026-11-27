@@ -1,5 +1,5 @@
 /**
- * Settings > What Jarvis has learned: the standing instructions and corrections Jarvis keeps about how you
+ * Settings > What Zuvo has learned: the standing instructions and corrections Zuvo keeps about how you
  * like things done, each one removable. The backend owns the list (learning.py); this file only shows it and
  * sends `lesson_delete`.
  *

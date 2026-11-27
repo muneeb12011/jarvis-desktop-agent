@@ -99,7 +99,7 @@ def meeting_notes(id: int | None = None, query: str = "", include_transcript: bo
     return "\n\n".join(x for x in out if x)
 
 
-@tool("list_meetings", "Recent meetings Jarvis took notes on.", category="meeting")
+@tool("list_meetings", "Recent meetings Zuvo took notes on.", category="meeting")
 def list_meetings() -> str:
     items = meeting.recent()
     if not items:

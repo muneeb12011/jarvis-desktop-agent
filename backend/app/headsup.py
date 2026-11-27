@@ -1,5 +1,5 @@
 """
-Heads-up: Jarvis notices things on your screen and offers one line of help,
+Heads-up: Zuvo notices things on your screen and offers one line of help,
 without being asked.
 
     Terminal / VS Code shows a Python traceback, npm ERR!, a TypeScript error,
@@ -18,7 +18,7 @@ How it stays cheap and private:
   that error go to the model for the one-line explanation.
 - An error already on screen when a window is first seen is ignored, each distinct
   error is offered once, there's a cooldown between offers, apps can be muted,
-  and it stays quiet while Jarvis itself is working.
+  and it stays quiet while Zuvo itself is working.
 """
 
 from __future__ import annotations
@@ -328,6 +328,8 @@ class Watcher:
         found = detect_error(text)
         first_look = fg.hwnd not in self.baselined
         self.baselined.add(fg.hwnd)
+        if len(self.baselined) > 500:  # window handles of long-closed windows: forget them (bounded memory)
+            self.baselined = {fg.hwnd}
         if not found:
             return None
         fp = fingerprint(exe, found.signature)
@@ -365,6 +367,10 @@ class Watcher:
         return s
 
     def _fresh(self, fp: str, now: float) -> bool:
+        if len(self.seen) > 300:  # runs for weeks: keep only what still matters for the 6-hour repeat rule
+            self.seen = {k: t for k, t in self.seen.items() if now - t < 6 * 3600}
+        if len(self.frozen_since) > 50:
+            self.frozen_since = {h: t for h, t in self.frozen_since.items() if now - t < 3600}
         if fp in self.seen and now - self.seen[fp] < 6 * 3600:
             return False
         if now - self.last_offer < COOLDOWN_SECONDS:
@@ -429,7 +435,7 @@ class Watcher:
                     continue
                 found: Suggestion | None = None
                 if not self.busy() and self.idle() < IDLE_SKIP_SECONDS:
-                    # UI Automation shares the single GUI thread with Jarvis's own clicks.
+                    # UI Automation shares the single GUI thread with Zuvo's own clicks.
                     found = await loop.run_in_executor(UI_POOL, self.scan_foreground)
                 if found is None and tick % 2 == 0:
                     found = await asyncio.to_thread(self.scan_downloads)

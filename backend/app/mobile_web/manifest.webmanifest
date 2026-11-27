@@ -1,0 +1,28 @@
+{
+  "name": "Zuvo",
+  "short_name": "Zuvo",
+  "description": "Your Zuvo PC agent, in your pocket: talk to it, watch it work, approve its actions.",
+  "id": "/",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07080a",
+  "theme_color": "#07080a",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Talk to Zuvo", "short_name": "Talk", "url": "/?talk=1", "icons": [{ "src": "icon-192.png", "sizes": "192x192" }] },
+    { "name": "See my screen", "short_name": "Screen", "url": "/?tab=screen", "icons": [{ "src": "icon-192.png", "sizes": "192x192" }] },
+    { "name": "Tasks and teams", "short_name": "Tasks", "url": "/?tab=tasks", "icons": [{ "src": "icon-192.png", "sizes": "192x192" }] }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": { "title": "share_title", "text": "share_text", "url": "share_url" }
+  }
+}

@@ -55,7 +55,7 @@ def hud(monkeypatch):
 
 
 def test_new_actions_pass_validation_and_junk_does_not():
-    for name in ("provider_test", "provider_save"):
+    for name in ("provider_test", "provider_save", "provider_models"):
         msg = parse_client_message({"type": "action", "name": name, "args": {"provider": "groq"}})
         assert isinstance(msg, ActionMessage) and msg.name == name
     with pytest.raises(MessageValidationError):
@@ -69,16 +69,16 @@ def test_state_sent_to_the_hud_is_json_safe():
 def test_provider_test_reports_back_to_the_asking_hud(hud, monkeypatch):
     monkeypatch.setattr(onboarding.requests, "get", lambda *a, **k: _Resp(401))
     hud.run("provider_test", {"provider": "anthropic", "key": KEY})
-    assert hud.sent == [
-        {
-            "type": "provider_result",
-            "kind": "test",
-            "provider": "anthropic",
-            "ok": False,
-            "message": "Claude rejected that key. Copy it again from the provider's page.",
-            "models": [],
-        }
-    ]
+    (sent,) = hud.sent
+    assert {k: sent[k] for k in ("type", "kind", "provider", "ok", "message", "models")} == {
+        "type": "provider_result",
+        "kind": "test",
+        "provider": "anthropic",
+        "ok": False,
+        "message": "Claude rejected that key. Copy it again from the provider's page.",
+        "models": [],
+    }
+    assert sent["catalog"]["models"]  # the model picker still gets the suggested list
     assert hud.broadcast == []
 
 
@@ -120,3 +120,14 @@ def test_malformed_payloads_are_handled_not_crashed(hud):
     hud.run("provider_test", {})
     assert all(m.get("ok") is False or m.get("type") == "notice" for m in hud.sent)
     assert hud.broadcast == []
+
+
+def test_provider_models_sends_the_picker_list(hud, monkeypatch):
+    body = {"data": [{"id": "openai/gpt-oss-120b"}, {"id": "whisper-large-v3"}]}
+    monkeypatch.setattr(config, "GROQ_API_KEY", KEY)
+    monkeypatch.setattr(onboarding.requests, "get", lambda *a, **k: _Resp(200, body))
+    hud.run("provider_models", {"provider": "groq"})
+    (sent,) = hud.sent
+    assert sent["kind"] == "models" and sent["catalog"]["live"]
+    assert [m["id"] for m in sent["catalog"]["models"]] == ["openai/gpt-oss-120b"]
+    assert KEY not in json.dumps(sent)

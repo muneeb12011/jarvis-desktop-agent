@@ -1,40 +1,105 @@
 # Python
 .venv/
 venv/
+env/
 __pycache__/
+*.py[cod]
 *.pyc
+*.egg-info/
+.eggs/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+.hypothesis/
 
-# Node / Electron (frontend)
+# Node / Electron (frontend, mobile)
 node_modules/
 frontend/dist/
 frontend/out/
 frontend/release/
 frontend/build/
+mobile/dist/
+dist/
+build/
+*.tsbuildinfo
 
-# Secrets
+# Rust (native audio front end)
+native/**/target/
+target/
+*.pdb
+*.whl
+
+# Secrets: never commit these
 .env
 .env.*
 !.env.example
 token.json
 credentials.json
 *.pem
+*.key
+*.vault
+keys.vault
+audit.key
+secrets/
+*.p12
+*.pfx
 
-# Local data and logs
+# Local data, logs and traces (created at runtime)
 *.db
+*.db-shm
+*.db-wal
+*.db.empty
+*.db.corrupt-*
+*.sqlite
+*.sqlite3
 logs/
 *.log
+audit_log*.jsonl
+traces.db*
+provenance.db*
+redteam.json
 backend/inbox/
 backend/undo/
+backend/proofs/
+backend/exports/
+backend/rehearsals/
+backend/screenshots/
 .playwright-mcp/
+frontend/ui-test/fixtures-brain-state.json
 
-# Backups and installer output
+# Downloaded models and caches
+models/
+*.onnx
+*.gguf
+*.ggml
+*.bin
+*.pt
+*.safetensors
+.cache/
+huggingface/
+
+# Backups, sync bundles, installer output
 _backup_v2/
+_backup_installer_look/
+_fbfix/
+_b.tgz
+.jarvis-sync.tgz
+*.bak
 installer/output/
+build-installer.log
+setup.log
+
+# Scratch files
+backend/_unused_delete_me.py
+backend/extracted_*.png
+backend/camscanner_page.png
 
 # OS / editor
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
+.idea/
+*.swp

@@ -1,0 +1,60 @@
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_live_model_probe(monkeypatch):
+    """Testing a key also sends the chosen model one tiny chat request. Keep that off the network in tests;
+    tests that care about it patch onboarding._probe themselves."""
+    from app import onboarding
+
+    monkeypatch.setattr(onboarding, "_probe", lambda *a, **k: (True, ""))
+
+
+@pytest.fixture(autouse=True)
+def _private_security_files(tmp_path, monkeypatch):
+    """The action log and tool policy write to the data folder; keep tests out of the real one."""
+    from app import audit, policy
+
+    monkeypatch.setattr(audit, "_dir", lambda: tmp_path)
+    monkeypatch.setattr(policy, "_path", lambda: tmp_path / "tool_policy.json")
+    audit.reset_for_tests()
+    policy.reset_for_tests()
+    yield
+    audit.reset_for_tests()
+    policy.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _private_proof_files(tmp_path_factory, monkeypatch):
+    """Rehearsals, proof cards and the compiler's run log stay out of the real data folder in tests, and the
+    independent checker runs on code checks only (no model call)."""
+    from app import compiler, proofs
+
+    own = tmp_path_factory.mktemp("proofwork")  # not tmp_path: some tests snapshot that whole folder
+    monkeypatch.setenv("JARVIS_REHEARSAL_DIR", str(own / "rehearsals"))
+    monkeypatch.setenv("JARVIS_JUDGE_MODEL", "none")
+    (own / "proofs").mkdir()
+    monkeypatch.setattr(proofs, "_dir", lambda: own / "proofs")
+    monkeypatch.setattr(compiler, "_db_path", lambda: own / "compiler.db")
+
+
+@pytest.fixture(autouse=True)
+def _private_trace_store(tmp_path_factory, monkeypatch):
+    """Request traces (tracing.py) go to a throwaway database in tests, and the detectors start clean."""
+    from app import trace_detect, tracing
+
+    tracing.use_store_path(tmp_path_factory.mktemp("traces") / "traces.db")
+    trace_detect.reset()
+    tracing.reset_metrics()
+    yield
+    tracing.use_store_path(None)
+    trace_detect.reset()
+
+
+@pytest.fixture(autouse=True)
+def _private_provenance_registry(tmp_path_factory, monkeypatch):
+    """Phase 2: what tainted requests saved (provenance.py) goes to a throwaway database in tests."""
+    from app import provenance
+
+    own = tmp_path_factory.mktemp("provenance")
+    monkeypatch.setattr(provenance, "_reg_path", lambda: own / "provenance.db")

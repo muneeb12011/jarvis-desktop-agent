@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "jarvis_audio"
+version = "0.1.0"
+description = "Optional native audio front end for Jarvis Talk mode (Rust)."
+requires-python = ">=3.9"
+
+[tool.maturin]
+features = ["python"]

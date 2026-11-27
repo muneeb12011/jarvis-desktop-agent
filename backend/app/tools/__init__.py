@@ -1,5 +1,5 @@
 """
-Tool registry. Every capability Jarvis has is a plain Python function
+Tool registry. Every capability Zuvo has is a plain Python function
 registered with @tool. The registry turns them into native function-calling
 specs for whichever LLM is active, and tells the agent which calls need your
 approval before they run.
@@ -50,12 +50,15 @@ class Tool:
 
     def confirmation_reason(self, args: dict[str, Any]) -> str | None:
         level = config.CONFIRM_LEVEL
-        if level == "off":
-            return None
-        # "Work without asking" mode skips routine approvals but never a HardConfirm one.
-        free = autonomy.active()
+        # "Work without asking" mode and approvals "off" skip routine approvals, but never a HardConfirm one:
+        # wiping a disk, running code from the internet or posting from your accounts always asks.
+        free = autonomy.active() or level == "off"
         if self.confirm:
-            reason = self.confirm(args)
+            try:
+                reason = self.confirm(args)
+            except Exception:
+                logger.exception("approval rule for %s failed; asking to be safe", self.name)
+                reason = autonomy.HardConfirm(f"Run {self.name}?")
             if reason:
                 return reason if isinstance(reason, autonomy.HardConfirm) or not free else None
         if level == "strict" and self.mutates and not free:
@@ -117,16 +120,30 @@ def load_all() -> dict[str, Tool]:
     from . import (  # noqa: F401
         ai_agents_tools,
         automation,
+        clip_tools,
+        code_tools,
+        dataentry_tools,
+        dev_tools,
+        docs_tools,
         extras,
         filemgmt,
         files,
         headsup_tools,
         knowledge,
+        leads_tools,
         learning_tools,
+        outreach_tools,
         meeting_tools,
         people_tools,
+        profile_tools,
+        proof_tools,
         screen,
+        screenmem_tools,
+        security_tools,
+        selfmodel_tools,
+        skill_tools,
         system,
+        team_tools,
         web,
     )
 

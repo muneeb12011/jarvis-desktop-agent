@@ -455,7 +455,7 @@ def power(action: str) -> str:
 _READ_ONLY = re.compile(
     r"^\s*(get-|test-|measure-|select-|where-|sort-|format-|out-string|resolve-|find-|search-|"
     r"dir\b|ls\b|echo\b|write-output|whoami|hostname|ipconfig|systeminfo|tasklist|ping|nslookup|"
-    r"\$psversiontable|\[environment\]|python --version|node --version|git status|git log)",
+    r"\$psversiontable|\[environment\]|python --version|node --version|git status|git log|git diff|git branch\s*$|git remote -v)",
     re.IGNORECASE,
 )
 _DANGER_HINTS = re.compile(
@@ -475,7 +475,10 @@ _HARD_SHELL = re.compile(
     r"|\bsc(?:\.exe)?\s+(?:delete|config|create|stop)|new-service|set-service|set-executionpolicy|\bnetsh\b|\bschtasks\b"
     r"|disable-\w+|uninstall|msiexec[^|;]*/x|\bnet\s+(?:user|localgroup)|takeown|icacls|-verb\s+runas"
     r"|\biex\b|invoke-expression|downloadstring|\b(?:iwr|invoke-webrequest|curl|wget)\b[^|;]*\|\s*(?:iex|invoke-expression|powershell|cmd)"
-    r"|\bcmdkey\b|get-credential|\.ssh\b|id_rsa)",
+    r"|\bcmdkey\b|get-credential|\.ssh\b|id_rsa"
+    # git that talks to the remote or throws work away: the git_* tools ask the same way
+    r"|\bgit\s+(?:push|pull|reset\s+--hard|clean\b[^|;]*-\w*f|checkout\s+--?\s|restore\b|rebase|branch\s+-D|stash\s+(?:drop|clear)|filter-branch|filter-repo)"
+    r"|--force(?:-with-lease)?\b)",
     re.IGNORECASE,
 )
 
@@ -494,14 +497,25 @@ def _confirm_shell(args: dict) -> str | None:
     "Run a PowerShell command and return its output. Use for anything the other tools can't do "
     "(file management, network info, installed programs, git, system settings). Read-only commands run "
     "immediately; anything that changes the system asks the user first.",
-    {"command": {"type": "string"}, "timeout_seconds": {"type": "integer"}},
+    {
+        "command": {"type": "string"},
+        "timeout_seconds": {"type": "integer"},
+        "working_folder": {"type": "string", "description": "Folder to run in, e.g. a project folder for its tests"},
+    },
     ["command"],
     category="shell",
     confirm=_confirm_shell,
     mutates=True,
 )
-def run_powershell(command: str, timeout_seconds: int = 60) -> ToolResult:
-    timeout = max(5, min(int(timeout_seconds or 60), 300))
+def run_powershell(command: str, timeout_seconds: int = 60, working_folder: str = "") -> ToolResult:
+    timeout = max(5, min(int(timeout_seconds or 60), 600))
+    if working_folder and working_folder.strip():
+        from ..platform_utils import resolve_path
+
+        folder = resolve_path(working_folder)
+        if not folder.is_dir():
+            return ToolResult(f"{folder} isn't a folder.", ok=False)
+        command = "Set-Location -LiteralPath '" + str(folder).replace("'", "''") + "'; " + command
     try:
         out = powershell(command, timeout=timeout)
     except subprocess.TimeoutExpired:
