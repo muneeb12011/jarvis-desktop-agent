@@ -16,7 +16,7 @@ from typing import Any
 
 from PIL import ImageDraw, ImageFont
 
-from .. import actuator, aim, capture, grounding, pixel_eyes, uia, winapi
+from .. import actuator, aim, background, capture, grounding, pixel_eyes, uia, winapi
 from . import ToolResult, tool
 
 STATE: dict[str, Any] = {"frame": None, "elements": [], "deferred": False, "goal": "", "clicks": []}
@@ -339,6 +339,10 @@ def click_element(id: int, button: str = "left", double: bool = False) -> ToolRe
     why = destructive_refusal(match.name) if match.control_type not in ("Edit", "Document", "ComboBox") else ""
     if why:
         return ToolResult(why, ok=False)
+    if button == "left":
+        how = background.press(match.rect, match.name, match.control_type, double)
+        if how:  # background mode: pressed through UI Automation, your mouse didn't move
+            return _observe(f"Pressed [{id}] {match.control_type} '{match.name}' without the mouse ({how}).")
     try:
         x, y = _element_point(match)
     except OffScreen as e:
@@ -517,6 +521,9 @@ def type_text(text: str, element_id: int | None = None, press_enter: bool = Fals
         _front()  # typing must never land in the HUD's own box
     if element_id is not None:
         match = next((e for e in STATE["elements"] if e.id == int(element_id)), None)
+        if match and not press_enter and background.fill(match.rect, match.name, text):
+            # background mode: the box was filled through UI Automation, no keyboard and no focus change
+            return _observe(f"Filled [{element_id}] '{match.name}' with {len(text)} characters without the keyboard.")
         if match:
             try:
                 pos = _element_point(match, "type_text")

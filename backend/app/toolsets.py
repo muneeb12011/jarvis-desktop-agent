@@ -141,6 +141,7 @@ GROUP_HELP = {
     "knowledge": "research a question in the background with cited sources, read research results, keep a fact from a page with its link",
     "intel": "watch RSS/Atom feeds and web pages (docs, changelogs, prices) in the background, list/stop watches, "
     "and read recent events from watched sources (GitHub, feeds, pages)",
+    "bgweb": "background mode: open, read, click and type on web pages in Zuvo's own Chrome window without the user's mouse or keyboard",
     "proof": "rehearse a web form in a throwaway browser (nothing is sent until the user approves the proof card), list proof cards waiting for approval",
     "security": "security self-test, check the tamper-evident action log, lock Zuvo so nothing can change",
     "code": "understand and work on the user's own code projects: index a project folder, overview, map of a big repo and its areas, search the source, find where a function is defined and used, outline a file, read numbered lines, make exact edits (diff, approval, undo), open in VS Code, start a new project",
@@ -280,6 +281,10 @@ def keyword_groups(text: str, known: set[str]) -> set[str]:
     from . import connectors  # Connections (Gmail, Slack, Notion...) route by their own keywords
 
     hits |= connectors.keyword_hits(low)
+    from . import background
+
+    if background.on():  # five small tools; web work goes to Zuvo's own Chrome window while this is on
+        hits.add("bgweb")
     # Mentioning an integration by name switches it on ("ask github...", "home assistant").
     for g in known:
         if ":" in g:

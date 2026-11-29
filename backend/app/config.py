@@ -153,6 +153,9 @@ VERIFY = _get("JARVIS_VERIFY", "auto").lower()
 PROOF_MODE = _get("JARVIS_PROOF", "auto").lower()
 # Request traces (tracing.py, the HUD's Trace view): on | off. Off stores nothing; IDs still flow.
 TRACE_MODE = _get("JARVIS_TRACE", "on").lower()
+# Work in the background (BACKGROUND.md): UI Automation instead of the mouse, Zuvo's own Chrome window for web work,
+# real input only after you pause. Settings > "Work in the background".
+BACKGROUND_MODE = _get("JARVIS_BACKGROUND", "off").lower()
 # Phase 2 (INJECTION-DEFENSE.md): provenance + capabilities + the deterministic policy engine. "off" falls back to
 # the previous guard.gate + policy.decide path exactly. Only settable in .env, never from a request.
 POLICY_ENGINE = _get("JARVIS_POLICY_ENGINE", "on").lower() not in ("off", "0", "false", "no")

@@ -149,6 +149,7 @@ def load_all() -> dict[str, Tool]:
         skill_tools,
         system,
         team_tools,
+        bg_web,
         web,
     )
 

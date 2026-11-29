@@ -74,7 +74,7 @@ DEFAULT_TRUST = {
     "integration": UNTRUSTED,  # events from connected services and feeds (events.py), whatever the service
 }
 
-_WEB = {"direction_lessons", "web_search", "read_webpage", "news_headlines", "rehearse_web_form", "daily_briefing"}
+_WEB = {"web_read", "web_open", "web_click", "web_type", "direction_lessons", "web_search", "read_webpage", "news_headlines", "rehearse_web_form", "daily_briefing"}
 _INTEGRATION = {"recent_intel_events", "knowledge_search", "research_result"}  # my_direction: own plan (trusted)
 _SOCIAL = {"read_feed", "find_leads", "enrich_lead", "lead_detail", "plan_comments", "show_comment_drafts", "list_leads", "comment_report"}
 _DOCUMENT = {"search_documents", "read_table", "meeting_notes", "check_data"}

@@ -71,7 +71,7 @@ _URL = re.compile(r"https?://[^\s<>\"')]+", re.I)
 
 # Tools a read-only capability may use (they only look or read). Anything else is outside its scope.
 READ_TOOLS_FILE = {"read_file", "read_table", "list_dir", "find_files", "search_documents", "code_read", "code_outline", "code_search", "code_symbol"}
-READ_TOOLS_WEB = {"read_webpage"}
+READ_TOOLS_WEB = {"read_webpage", "web_read"}
 READ_TOOLS_ANY = {"web_search", "news_headlines", "weather"}
 ALWAYS_OK = {
     "update_plan", "get_datetime", "about_me", "wait", "enable_tools", "screenshot",
@@ -80,7 +80,7 @@ ALWAYS_OK = {
 }
 PATH_KEYS = ("path", "source", "destination", "root", "folder", "working_folder", "parent", "target", "save_to")
 URL_KEYS = ("url",)
-NETWORK_TOOLS = READ_TOOLS_WEB | READ_TOOLS_ANY | {"open_url", "download_file", "rehearse_web_form", "find_leads", "enrich_lead", "read_feed", "play_youtube"}
+NETWORK_TOOLS = READ_TOOLS_WEB | READ_TOOLS_ANY | {"open_url", "web_open", "web_click", "web_type", "web_show", "download_file", "rehearse_web_form", "find_leads", "enrich_lead", "read_feed", "play_youtube"}
 
 
 @dataclass(frozen=True)
@@ -337,7 +337,7 @@ _TAB_KEYS = {
     ("ctrl", "pageup"), ("ctrl", "pagedown"), ("ctrl", "l"), ("alt", "d"), ("f6",), ("alt", "left"), ("alt", "right"),
     ("ctrl", "w"), ("ctrl", "shift", "t"), *((("ctrl", str(i)),) for i in range(1, 10)),
 }
-_LAUNCHERS = {"open_url", "open_path", "download_file", "play_youtube", "vscode_open", "vscode_new_project", "run_skill",
+_LAUNCHERS = {"open_url", "web_open", "open_path", "download_file", "play_youtube", "vscode_open", "vscode_new_project", "run_skill",
               "start_background_job", "start_team", "restore_workspace", "ai_agent_control", "power"}
 _WINDOW_TOOLS = {"focus_window": "title", "window_action": "title", "close_app": "name", "open_app": "name"}
 
@@ -454,7 +454,7 @@ def _scope_check(cap: Capability, name: str, tool: Any, args: dict, read_only_to
     launch = cap.launch and (lock or not scoped)
     switch = cap.switch and (lock or not scoped)
 
-    if name in ("open_url", "play_youtube") and not launch and not cap.page_only and _chrome_in_scope(cap):
+    if name in ("open_url", "web_open", "play_youtube") and not launch and not cap.page_only and _chrome_in_scope(cap):
         pass  # "use Chrome only": open_url opens a tab in that same Chrome (CHROME-ONLY.md), so it stays in scope
     elif name in _LAUNCHERS and not launch:
         return no(f"{name.replace('_', ' ')} would open something else, and {stay}", {"launch": True})

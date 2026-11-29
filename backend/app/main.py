@@ -428,6 +428,10 @@ async def lifespan(_app: FastAPI):
     settings.load()
     agent = Agent(hub.broadcast)
     selfmodel.bind(agent)
+    from . import hotpatch  # signed backend updates without a new installer (LAUNCH.md)
+
+    if hotpatch.enabled():
+        tasks.spawn(hotpatch.loop(hub.broadcast), name="hotpatch")
     global job_manager, engine
     job_manager = jobs.JobManager(hub.broadcast, agent.brain, on_finished=_job_finished)
     jobs.MANAGER = job_manager
@@ -455,6 +459,11 @@ async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
     tasks.install_loop_guard(loop)
     meeting.COPILOT = meeting.Copilot(lambda ev: loop.call_soon_threadsafe(tasks.spawn, hub.broadcast(ev)))
+    from . import background  # "I need your screen for a second" from the input thread (BACKGROUND.md)
+
+    background.NOTIFY = lambda text: loop.call_soon_threadsafe(
+        tasks.spawn, hub.broadcast({"type": "notice", "level": "info", "text": text}))
+    background.STOPPED = lambda: bool(getattr(agent, "_stopped", False))
     meeting.COPILOT.on_finished = lambda m: asyncio.run_coroutine_threadsafe(_finish_meeting(m), loop)
     RECORDER.on_stop = lambda ev, name, goal, why: asyncio.run_coroutine_threadsafe(
         _finish_recording(ev, name, goal, why), loop
@@ -1542,6 +1551,15 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
         elif name == "delete_routine":
             routines.delete(args.get("id"))
             await hub.broadcast(_routines_payload())
+        elif name == "hotpatch_check":
+            from . import hotpatch
+
+            try:
+                msg = await asyncio.to_thread(hotpatch.check_now)
+            except Exception as e:
+                msg = f"Couldn't check for updates: {e}"
+            await hub.send(ws, {"type": "notice", "level": "info", "text": msg})
+            await hub.send(ws, {"type": "settings", "settings": settings.current()})
         elif name == "set_activity":
             activity.set_enabled(bool(args.get("enabled")))
             await hub.broadcast({"type": "activity", "enabled": activity.enabled()})

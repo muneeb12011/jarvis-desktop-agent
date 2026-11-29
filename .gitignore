@@ -115,3 +115,11 @@ backend/sent_keys.json
 backend/experience.json
 backend/calibration.json
 *.tgz
+
+# Runtime data from launch work (2026-11-29): signed-patch build output, Zuvo Chrome profile (cookies), crash reports
+release-patch/
+chrome-zuvo/
+backend/crashes/
+backend/patches/
+backend/emailed.json
+backend/contacted.json

@@ -389,7 +389,11 @@
       </div>
 
       <div class="group">
+        <label class="switch"><input type="checkbox" id="optBackground" /><span>Work in the background (app controls and Zuvo's own Chrome window, not your mouse; it waits for you to pause when it can't avoid it)</span></label>
         <label class="switch"><input type="checkbox" id="optStartup" /><span>Start Zuvo when Windows starts</span></label>
+        <label class="switch"><input type="checkbox" id="optHotpatch" /><span>Install small fixes automatically (signed, undone by itself if they fail)</span></label>
+        <p class="hint" id="hotpatchInfo"></p>
+        <button id="hotpatchCheckBtn" class="ghost wide">Check for fixes now</button>
         <button id="newSessionBtn" class="ghost wide">Start a fresh conversation</button>
       </div>
 

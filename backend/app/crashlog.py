@@ -30,6 +30,8 @@ _installed = False
 
 
 def version() -> str:
+    if os.environ.get("ZUVO_VERSION"):
+        return os.environ["ZUVO_VERSION"]
     try:
         import json
 

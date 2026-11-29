@@ -9,7 +9,7 @@
  * packages; after an update it re-runs only if the requirements changed.
  */
 
-import { BrowserWindow, dialog } from "electron";
+import { app, BrowserWindow, dialog } from "electron";
 import { ChildProcess, spawn, spawnSync } from "child_process";
 import * as crypto from "crypto";
 import * as dotenv from "dotenv";
@@ -174,6 +174,15 @@ export function startBackend(rt: Runtime): void {
   // Append, so the log of the crash that triggered a restart is still there to read.
   const out = fs.openSync(path.join(rt.dataDir, "logs", "console.log"), recentCrashes ? "a" : "w");
   lastStart = Date.now();
+  const env = { ...process.env, JARVIS_DATA_DIR: rt.dataDir, JARVIS_APP_EXE: process.execPath, PYTHONUTF8: "1",
+    ZUVO_VERSION: app.getVersion(), ZUVO_PACKAGED: "1" };
+  // Signed hot patches (backend/app/hotpatch.py): swap in a staged patch, or roll back one that keeps the
+  // backend from starting. It never blocks the start for long and never stops it.
+  try {
+    const r = spawnSync(rt.python, ["-m", "app.hotpatch", "boot"], { cwd: rt.backendDir, env, windowsHide: true, timeout: 60000, encoding: "utf8" });
+    const said = `${r.stdout || ""}`.trim();
+    if (said && said !== "off" && said !== "nothing to do") fs.writeSync(out, `[hotpatch] ${said}\n`);
+  } catch { /* the backend starts anyway */ }
   const proc = spawn(
     rt.python,
     ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log", "--log-level", "warning"],
@@ -181,7 +190,7 @@ export function startBackend(rt: Runtime): void {
       cwd: rt.backendDir,
       windowsHide: true,
       stdio: ["ignore", out, out],
-      env: { ...process.env, JARVIS_DATA_DIR: rt.dataDir, JARVIS_APP_EXE: process.execPath, PYTHONUTF8: "1" },
+      env,
     },
   );
   backend = proc;

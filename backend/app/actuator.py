@@ -96,19 +96,42 @@ def _guard(fn, *args, **kwargs):
         raise UserAbort("Failsafe triggered (mouse moved to a screen corner).") from e
 
 
+class _borrowed:
+    """Background mode (background.py): wait until you're idle before real input, note where Zuvo left the
+    mouse after it, and (for mouse steps) put your cursor back where you had it. Does nothing when it's off."""
+
+    def __init__(self, give_back: bool = True):
+        self.back = give_back
+
+    def __enter__(self):
+        from . import background
+
+        self.bg = background
+        background.before_input()
+        return self
+
+    def __exit__(self, *exc):
+        self.bg.after_input()
+        if self.back:
+            self.bg.give_back()
+        return False
+
+
 def click(x: int, y: int, button: str = "left", clicks: int = 1, *, checked: bool = False) -> None:
     x, y = _place(x, y, checked, "click")
     gui = pg()
-    _guard(gui.moveTo, x, y, duration=0.12)
-    _guard(gui.click, x, y, clicks=clicks, interval=0.08, button=button)
+    with _borrowed():
+        _guard(gui.moveTo, x, y, duration=0.12)
+        _guard(gui.click, x, y, clicks=clicks, interval=0.08, button=button)
 
 
 def drag(x1: int, y1: int, x2: int, y2: int, *, checked: bool = False) -> None:
     x1, y1 = _place(x1, y1, checked, "drag")
     x2, y2 = _place(x2, y2, checked, "drag")
     gui = pg()
-    _guard(gui.moveTo, x1, y1, duration=0.1)
-    _guard(gui.dragTo, x2, y2, duration=0.5, button="left")
+    with _borrowed():
+        _guard(gui.moveTo, x1, y1, duration=0.1)
+        _guard(gui.dragTo, x2, y2, duration=0.5, button="left")
 
 
 def raw_click(x: int, y: int) -> None:
@@ -127,6 +150,11 @@ def raw_click(x: int, y: int) -> None:
 def type_text(text: str) -> None:
     """pyautogui.write drops non-ASCII characters and is slow, so anything
     long or non-ASCII is pasted through the clipboard (then restored)."""
+    with _borrowed(give_back=False):
+        _type(text)
+
+
+def _type(text: str) -> None:
     gui = pg()
     if text.isascii() and len(text) <= 40 and "\n" not in text:
         _guard(gui.write, text, interval=0.015)
@@ -150,15 +178,18 @@ def type_text(text: str) -> None:
 def hotkey(keys: list[str]) -> None:
     gui = pg()
     keys = normalize_keys(keys)
-    if len(keys) == 1:
-        _guard(gui.press, keys[0])
-    else:
-        _guard(gui.hotkey, *keys, interval=0.05)
+    with _borrowed(give_back=False):
+        if len(keys) == 1:
+            _guard(gui.press, keys[0])
+        else:
+            _guard(gui.hotkey, *keys, interval=0.05)
 
 
 def scroll(amount: int, x: int | None = None, y: int | None = None, *, checked: bool = False) -> None:
     gui = pg()
     if x is not None and y is not None:
         x, y = _place(x, y, checked, "scroll")
-        _guard(gui.moveTo, x, y, duration=0.1)
-    _guard(gui.scroll, amount)
+    with _borrowed():
+        if x is not None and y is not None:
+            _guard(gui.moveTo, x, y, duration=0.1)
+        _guard(gui.scroll, amount)

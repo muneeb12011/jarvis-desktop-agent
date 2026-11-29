@@ -27,6 +27,41 @@ that changed (the `.blockmap` file), and installs when Zuvo restarts. To ship fi
 3. Make a GitHub release and upload `Zuvo-Setup-<version>.exe`, its `.blockmap` and `latest.yml`.
 Collect fixes into one release a week rather than one a day.
 
+## Hot patches (backend fixes without an installer)
+
+Small Python fixes reach installed copies in minutes, with no installer. A patch is a signed zip of backend
+files. The full updater above is still the path for HUD changes, new packages and new versions.
+
+**One-time setup**
+1. Run `python tools\make_patch.py --notes "first"` once. It makes your update key:
+   - `%USERPROFILE%\.zuvo\patch_signing_key.pem` is the private key. Keep it secret and back it up.
+   - `backend\app\patch_pubkey.txt` is the public key.
+2. Build and release an installer that contains `patch_pubkey.txt`. Only copies that have this key accept
+   patches.
+3. Create the patch release once:
+   `gh release create hotpatches --title "Hot patches" --notes "Small fixes" --prerelease`.
+
+**Each fix**
+1. Edit the files under `backend\app`.
+2. Run `python tools\make_patch.py --notes "Fixes X"`. With no file list, it takes every backend file
+   changed since the last `v*` git tag, so each patch is cumulative. You can also list files yourself.
+3. Run `gh release upload hotpatches release-patch\patch.json release-patch\patch.json.sig release-patch\patch.zip --clobber`.
+
+**What happens on users' PCs**
+- Zuvo checks every 6 hours. It refuses a patch unless:
+  - the signature matches the built-in key;
+  - the patch is for exactly this app version;
+  - its number is newer than the last one applied;
+  - every file is under `backend/app` or `backend/evals`;
+  - the hash of the zip and of every file matches.
+- A patch that passes is staged and the user sees "Update ready".
+- At the next start, Zuvo backs up the old files and swaps in the new ones. Once the backend has stayed up
+  for 20 seconds, the user sees "Zuvo updated itself (patch N)".
+- If the backend fails to come up 3 starts in a row, the old files are restored and that patch is never
+  tried again.
+- Source copies (like your D:\transfer folder) never patch themselves.
+- `JARVIS_HOTPATCH=off` in `%APPDATA%\Jarvis\.env` turns hot patches off.
+
 ## Only you can do these
 
 1. **Buy a code-signing certificate.** Microsoft's Artifact Signing (about $9.99 a month) only accepts

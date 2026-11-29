@@ -1276,6 +1276,12 @@ function renderSettings(s: any) {
   segmented(el.rateGroup, rates, s.tts_rate, (v) => send({ type: "settings", changes: { tts_rate: v } }));
   segmented(el.confirmGroup, CONFIRM_LABELS, s.confirm_level, (v) => send({ type: "settings", changes: { confirm_level: v } }));
   el.optStartup.checked = Boolean(s.startup);
+  const bg = document.getElementById("optBackground") as HTMLInputElement | null;
+  if (bg) bg.checked = s.background_mode === "on";
+  const hp = document.getElementById("optHotpatch") as HTMLInputElement | null;
+  if (hp) hp.checked = s.hotpatch !== false;
+  const hpInfo = document.getElementById("hotpatchInfo");
+  if (hpInfo) hpInfo.textContent = s.hotpatch_info ?? "";
   if (document.activeElement !== el.optTitle) el.optTitle.value = s.user_title ?? "";
   if (document.activeElement !== el.optCity) el.optCity.value = s.city ?? "";
   if (el.optSttWords && document.activeElement !== el.optSttWords) el.optSttWords.value = s.stt_words ?? "";
@@ -1311,6 +1317,11 @@ el.optWake.addEventListener("change", () => void applyWake(el.optWake.checked));
 el.optFollow.addEventListener("change", () => { followUp = el.optFollow.checked; prefs.set("follow", followUp); });
 el.optBarge.addEventListener("change", () => { bargeIn = el.optBarge.checked; prefs.set("barge", bargeIn); });
 el.optStartup.addEventListener("change", () => send({ type: "settings", changes: { startup: el.optStartup.checked } }));
+document.getElementById("optBackground")?.addEventListener("change", (e) =>
+  send({ type: "settings", changes: { background_mode: (e.target as HTMLInputElement).checked ? "on" : "off" } }));
+document.getElementById("optHotpatch")?.addEventListener("change", (e) =>
+  send({ type: "settings", changes: { hotpatch: (e.target as HTMLInputElement).checked } }));
+document.getElementById("hotpatchCheckBtn")?.addEventListener("click", () => hudAction("hotpatch_check", {}));
 el.optTitle.addEventListener("change", () => send({ type: "settings", changes: { user_title: el.optTitle.value } }));
 el.optCity.addEventListener("change", () => send({ type: "settings", changes: { city: el.optCity.value } }));
 el.optSttWords?.addEventListener("change", () => send({ type: "settings", changes: { stt_words: el.optSttWords.value } }));

@@ -32,6 +32,9 @@ UNTRUSTED_TOOLS = frozenset(
     {
         "web_search",
         "read_webpage",
+        "web_read",
+        "web_click",
+        "web_open",
         "news_headlines",
         "read_file",
         "read_window_text",
@@ -225,7 +228,7 @@ def gate(taint: Taint, tool: Any, args: dict, reason: str | None) -> str | None:
         return reason
     external = (getattr(tool, "source", "builtin") or "builtin") != "builtin"
     changes = bool(getattr(tool, "mutates", False) or getattr(tool, "ui_thread", False) or getattr(tool, "confirm", None))
-    if taint.suspicious and name not in _HARMLESS and (changes or name in _PERSISTENT or name == "open_url"):
+    if taint.suspicious and name not in _HARMLESS and (changes or name in _PERSISTENT or name in ("open_url", "web_open")):
         return HardConfirm(
             f"{(reason + chr(10)) if reason else ''}Careful: {taint.suspicious_source} contained text that tries to "
             f'give me orders ("{taint.suspicious}"). Only say yes if YOU want {name.replace("_", " ")} to run.'

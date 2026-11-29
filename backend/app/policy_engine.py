@@ -38,7 +38,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import capabilities, config, guard, mailsense, outbox, policy, provenance, recipients
+from . import bgchrome, capabilities, config, guard, mailsense, outbox, policy, provenance, recipients
 from .autonomy import HardConfirm
 
 logger = logging.getLogger(__name__)
@@ -108,9 +108,11 @@ def classify(tool: Any, args: dict) -> str:
         return "send"
     if name == "fill_form" and args.get("submit_id"):
         return "send"
-    if name == "type_text" and args.get("press_enter"):
+    if name in ("type_text", "web_type") and args.get("press_enter"):
         return "send"
-    if name == "open_url":
+    if name == "web_click" and bgchrome.SEND_WORDS.search(str(args.get("target", ""))):
+        return "send"
+    if name in ("open_url", "web_open"):
         q = urllib.parse.urlsplit(str(args.get("url", ""))).query
         return "send" if len(q) >= 8 else ""
     if name in _DELETE:
@@ -239,6 +241,8 @@ def decide(
             why = mailsense.refusal(name, args or {})
             if why:
                 d = Decision(DENY, "email.check", refusal=why, klass="send", sources=d.sources)
+        if d.action != DENY and d.extend is None and enabled() and name in bgchrome.SENDS:
+            d = _web_review(name, args or {}, d)
         return _log(name, d)
     except Exception:
         logger.exception("policy engine failed on %s; refusing to be safe", name)
@@ -253,7 +257,7 @@ SAFETY_FILES = frozenset({
     "policy_engine.py", "policy.py", "guard.py", "capabilities.py", "provenance.py", "verify.py", "proof_judge.py",
     "audit.py", "grounding.py", "calibrate.py", "outbox.py", "actuator.py", "screen_lease.py",
     "contracts.py", "replay.py", "chaos.py", "test_regressions.py", "recipients.py", "contacted.json",
-    "mailsense.py", "emailed.json", "typofix.py",
+    "mailsense.py", "emailed.json", "background.py", "bgchrome.py", "bg_web.py", "typofix.py", "hotpatch.py", "patch_pubkey.txt", "make_patch.py",
     "events.py", "monitor.py", "github_watch.py", "watches.py", "alerts.py", "intel_api.py", "connections_state.json",
     "comms_watch.py", "correlate.py", "chrome.py", "standing_prefs.py", "standing_prefs.json",
     "intel_alerts.json", "constraints.py", "active_rules.json", "experience.json", "echo.py", "screen.py",
@@ -448,6 +452,22 @@ def _review(name: str, args: dict, sent: outbox.Outbox | None, d: Decision) -> D
         card = card.replace("To: ", f"To: {who}, in ", 1)
     rule = "outreach.duplicate" if ("ALREADY SENT" in card or card.startswith("I already")) else "outreach.review"
     extra = _keep(d.reason) if d.action == APPROVE else None
+    return Decision(APPROVE, rule, HardConfirm(f"{card}\n{extra}" if extra else card), klass="send", sources=d.sources)
+
+
+def _web_review(name: str, args: dict, d: Decision) -> Decision:
+    """Background mode, Zuvo's own Chrome window: every send or submit is a card with the page and exact text, and
+    a personal message must match the person on the page (same recipients check as the screen path)."""
+    card = bgchrome.review(name, args)
+    if not card:
+        return d
+    text = str(args.get("text", ""))
+    if text and recipients.looks_personal(text):
+        refusal, _who = recipients.check(text, bgchrome.page_window())
+        if refusal:
+            return Decision(DENY, "outreach.recipient", refusal=refusal, klass="send", sources=d.sources)
+    extra = _keep(d.reason) if d.action == APPROVE else None
+    rule = "web.duplicate" if "ALREADY SENT" in card else "web.send"
     return Decision(APPROVE, rule, HardConfirm(f"{card}\n{extra}" if extra else card), klass="send", sources=d.sources)
 
 

@@ -41,6 +41,7 @@ _MAP = {
     "proof_mode": "PROOF_MODE",
     "bench_nightly": "BENCH_NIGHTLY",
     "trace_mode": "TRACE_MODE",
+    "background_mode": "BACKGROUND_MODE",
 }
 
 
@@ -59,6 +60,12 @@ def load() -> None:
             setattr(config, attr, value)
 
 
+def _hotpatch():
+    from . import hotpatch
+
+    return hotpatch
+
+
 def current() -> dict:
     return {
         "tts_voice": config.TTS_VOICE,
@@ -71,7 +78,10 @@ def current() -> dict:
         "proof_mode": getattr(config, "PROOF_MODE", "auto"),
         "bench_nightly": getattr(config, "BENCH_NIGHTLY", "off"),
         "trace_mode": getattr(config, "TRACE_MODE", "on"),
+        "background_mode": getattr(config, "BACKGROUND_MODE", "off"),
         "startup": startup_enabled(),
+        "hotpatch": _hotpatch().auto(),
+        "hotpatch_info": _hotpatch().summary(),
         "voices": VOICES,
         "rates": RATES,
     }
@@ -83,6 +93,9 @@ def update(changes: dict) -> dict:
         if key == "startup":
             set_startup(bool(value))
             continue
+        if key == "hotpatch":
+            _hotpatch().set_auto(bool(value))
+            continue
         if key not in _MAP or not isinstance(value, str):
             continue
         value = value.strip()
@@ -92,7 +105,7 @@ def update(changes: dict) -> dict:
             continue
         if key == "confirm_level" and value not in CONFIRM_LEVELS:
             continue
-        if key == "trace_mode" and value not in ("on", "off"):
+        if key in ("trace_mode", "background_mode") and value not in ("on", "off"):
             continue
         if key == "proof_mode" and value not in ("off", "auto", "always"):
             continue

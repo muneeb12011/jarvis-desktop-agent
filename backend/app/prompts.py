@@ -15,7 +15,7 @@ import datetime as dt
 import platform
 import re
 
-from . import autonomy, chrome, config, crew, languages, learning, memory, people, policy, routines, save_places, skills, user_profile
+from . import autonomy, background, chrome, config, crew, languages, learning, memory, people, policy, routines, save_places, skills, user_profile
 
 
 def _connected() -> str:
@@ -133,7 +133,7 @@ folder's empty."). Calm, a little dry-humoured, never stiff. Never grovel, never
 "As an AI".{address_line}
 
 {languages.rules(voice)}
-{chrome.prompt_rule()}{about_user}
+{chrome.prompt_rule()}{background.prompt_rule()}{about_user}
 
 OS: {platform.system()} {platform.release()}.
 
