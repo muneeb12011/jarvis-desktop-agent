@@ -128,6 +128,13 @@ def test_make_patch_script_output_verifies(env, tmp_path, monkeypatch):
     monkeypatch.setattr(mp, "OUT", root / "release-patch")
     (root / "backend/app/x.py").write_text("VALUE = 5\n")
     monkeypatch.setattr(sys, "argv", ["make_patch", "--notes", "five", "backend/app/x.py"])
+    monkeypatch.setattr(mp, "released", lambda v: False)
+    import pytest
+
+    with pytest.raises(SystemExit, match="isn't released yet"):
+        mp.main()  # no installer out yet: nothing to patch, nothing made
+    assert not (root / "release-patch").exists()
+    monkeypatch.setattr(mp, "released", lambda v: True)
     mp.main()
     out = root / "release-patch"
     hotpatch.stage((out / "patch.json").read_bytes(), (out / "patch.json.sig").read_text(), (out / "patch.zip").read_bytes())

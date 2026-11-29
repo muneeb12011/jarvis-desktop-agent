@@ -74,6 +74,12 @@ def changed_since_tag() -> list[str]:
     return out
 
 
+def released(version: str) -> bool:
+    """The installer for this version was tagged (v<version>), so people can have it and a patch has a target."""
+    out = subprocess.run(["git", "tag", "-l", f"v{version}"], cwd=ROOT, capture_output=True, text=True).stdout
+    return bool(out.strip())
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*")
@@ -81,8 +87,11 @@ def main() -> None:
     ap.add_argument("--number", type=int, help="patch number (default: one more than the last one made)")
     a = ap.parse_args()
 
-    key = load_or_make_key()
     version = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))["version"]
+    if not released(version):
+        sys.exit(f"Zuvo {version} isn't released yet (no git tag v{version}), so nobody has it to patch. "
+                 "Release the installer first; changes made before that just go in the installer.")
+    key = load_or_make_key()
     files = [Path(f).as_posix() for f in (a.files or changed_since_tag())]
     files = sorted({str(Path(f).resolve().relative_to(ROOT).as_posix()) if Path(f).is_absolute() else f for f in files})
     files = [f for f in files if (ROOT / f).is_file() and not f.endswith(".pyc") and "__pycache__" not in f]
