@@ -86,6 +86,14 @@ const spans = [
   check("opening a request asks for its steps", sent("trace_get").some((m) => m.args.trace_id === T1));
   push({ type: "trace", trace: row(), spans, alerts: [] });
   await wait(10);
+  // Phase 4: re-run with stubs, promote, bundle (HTTP, REPLAY.md)
+  click(d.querySelector('#traceSheet [data-act="rerun"]'));
+  await wait(20);
+  check("Re-run with stubs posts to the replay endpoint", fetches.some((f) => f.url.endsWith(`/api/replay/${T1}/run`)));
+  click(d.querySelector('#traceSheet [data-act="promote"]'));
+  await wait(20);
+  check("Promote posts the request's title as the test name", fetches.some((f) => f.url.endsWith(`/api/replay/${T1}/promote`) && JSON.parse(f.body).name !== undefined));
+  check("a failed replay call is shown, not swallowed", /Didn't work|Couldn't/.test(d.getElementById("traceReplayNote").textContent));
   let steps = d.querySelectorAll("#traceSheet .trace-step");
   check("every step is listed in order", steps.length === 7 && /speech to text/.test(steps[0].textContent) && /text to speech/.test(steps[6].textContent));
   check("each step shows its latency", /800 ms/.test(steps[0].textContent) && /2.50 s/.test(steps[2].textContent), steps[2] && steps[2].textContent);

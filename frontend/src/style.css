@@ -561,6 +561,7 @@ select option, select optgroup { background: var(--bg-raise); color: var(--text)
   text-transform: uppercase;
   color: var(--danger);
 }
+#confirm.scope::before { content: "Outside what you allowed"; }
 #confirmReason { margin: 0 0 var(--s-3); white-space: pre-wrap; font-size: 13px; color: var(--text); max-height: 130px; overflow: auto; user-select: text; }
 #confirmButtons { display: flex; gap: var(--s-2); justify-content: flex-end; }
 #confirmButtons button {
@@ -1401,7 +1402,7 @@ body.layout-big.talk-on #talkCaption { font-size: 20px; max-width: 40ch; }
 .phoneWhere code, .phonePair code { font-size: 12px; background: var(--surface-2); padding: 1px 6px; border-radius: 6px; word-break: break-all; }
 .phonePair { display: flex; gap: 14px; align-items: flex-start; margin: 10px 0; padding: 12px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border); }
 .phoneQr { width: 168px; height: 168px; flex: none; border-radius: 10px; overflow: hidden; background: #fff; }
-.phoneQr svg { width: 100%; height: 100%; display: block; }
+.phoneQr svg { width: 100%; height: 100%; display: block; fill: #000; stroke: none; } /* the global svg icon style (outline, no fill) painted the QR white */
 .phonePairInfo { min-width: 0; flex: 1; }
 .phonePairInfo p { margin: 0 0 8px; }
 .phoneShort { font-size: 18px; letter-spacing: 0.15em; color: var(--text); }
@@ -1586,3 +1587,47 @@ body { --state: var(--accent); --state-soft: var(--accent-soft); }
 .securityList li { padding: 3px 0; border-top: 1px solid var(--border-2); }
 .securityList li.bad b { color: var(--danger, #ff5c7a); }
 .securityList li.good b { color: var(--ok, #5ee0a0); }
+
+/* Settings > Intelligence (intel-ui.ts) */
+.intelSection { margin-top: var(--s-3); padding-top: var(--s-2); border-top: 1px solid var(--border); }
+.intelSection h4 { margin: 0 0 6px; font-size: 12.5px; font-weight: 600; color: var(--text-2); letter-spacing: 0.02em; }
+.intelList { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.intelList > li { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-xs); background: var(--surface); }
+.intelList > li.empty { color: var(--text-3); font-size: 12.5px; }
+.intelLine { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.intelLine b { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.intelList .row { flex-wrap: wrap; margin-top: 4px; }
+.intelList .row .ghost { flex: 0 0 auto; }
+.intelContent { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: hidden; }
+.intelEvent.p3 { border-color: rgba(255, 92, 122, 0.45); }
+.intelEvent.p2 { border-color: rgba(255, 154, 60, 0.35); }
+.intelAdd { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+.intelAdd input, .intelAdd select, .intelQuiet input, .intelEvery {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border-2); border-radius: var(--r-xs);
+  padding: 5px 8px; font-size: 12.5px; min-width: 0;
+}
+.intelAdd input { flex: 1 1 160px; }
+.intelQuiet { flex-wrap: wrap; }
+.intelQuiet input { width: 64px; }
+.intelLevel { margin: 4px 0 8px; }
+.intelSnooze { flex-wrap: wrap; margin-top: 4px; }
+.intelSnooze .ghost { flex: 0 0 auto; }
+.intelSuggestion { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(120, 160, 255, 0.07); border: 1px solid rgba(120, 160, 255, 0.2); }
+.intelSuggestion pre.intelContent, .intelDiag pre.intelContent { font-family: inherit; max-height: 14em; overflow: auto; }
+.intelDiag pre.intelContent { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+.intelDiag summary { cursor: pointer; font-size: 12px; color: var(--text-2); margin-top: 4px; }
+.phoneFp code { word-break: break-all; font-size: 11px; }
+
+/* Settings > Rules and learning (learning-ui.ts) */
+.learnBody { flex: 1; min-width: 0; }
+.learnOff .lessonText { opacity: 0.55; text-decoration: line-through; }
+#learnGroup h4 { margin: var(--s-2) 0 4px; font-size: 12px; color: var(--text-3); }
+
+/* Header fit (2026-11-29): with Proof, Trace and Feeds added the buttons ran into the window edge.
+   The buttons stay a fixed size and never touch the edge; the status pill and model name give way instead. */
+#bar { padding-right: 12px; min-width: 0; }
+#stateWord { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#brainName { flex: 0 1 auto; }
+#barButtons { flex: 0 1 auto; min-width: 0; gap: 0; }
+#barButtons > .icon { width: 28px; flex: none; }
+@media (max-width: 460px) { #brainName { display: none; } #barButtons > .icon { width: 27px; } }

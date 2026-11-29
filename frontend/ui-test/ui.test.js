@@ -507,6 +507,21 @@ const brainsStatus = [
   push({ type: "hello", name: "Zuvo", stt: "whisper:base.en", brains: brainsStatus, busy: false, greeting: "", settings: { voices: [], rates: { normal: "normal" }, tts_voice: "", tts_rate: "normal", confirm_level: "normal", startup: false, user_title: "", city: "" }, integrations: [], activity: false, setup: { done: true }, meeting: null, brain_setup: state });
   check("the default name still wakes on its usual mis-hearings", w.eval('WAKE.test("jarvas, what time is it") && WAKE.test("zoovo, what time is it")'));
 
+  // ---- scope lock card (SCOPE-LOCK.md) ----
+  if (!w.HTMLElement.prototype.animate) w.HTMLElement.prototype.animate = () => ({ cancel() {} });  // jsdom has no Web Animations
+  const allow = d.getElementById("allowBtn"), deny = d.getElementById("denyBtn");
+  const plainAllow = allow.textContent, plainDeny = deny.textContent;
+  push({ type: "confirm_request", id: "sc1", name: "open_app", args: { name: "msedge" }, kind: "scope", timeout: 60,
+    reason: "This is outside what you allowed for this task: opening msedge would leave chrome.\nAllow Zuvo to open apps, files or links for the rest of this task? If not, the task stops." });
+  await wait(20);
+  check("a scope card says it widens this task only", allow.textContent === "Allow for this task" && deny.textContent === "No, stop the task" && /outside what you allowed/.test(d.getElementById("confirmReason").textContent));
+  deny.click();
+  check("No on a scope card answers it declined", JSON.stringify(lastSent()) === JSON.stringify({ type: "confirm", id: "sc1", approved: false }), JSON.stringify(lastSent()));
+  push({ type: "confirm_request", id: "n1", name: "write_file", args: {}, reason: "Write a file?", timeout: 60 });
+  await wait(20);
+  check("an ordinary card keeps its own buttons", allow.textContent === plainAllow && deny.textContent === plainDeny);
+  allow.click();
+
   // old UI still works
   push({ type: "notice", text: "hello there" });
   check("other message types still handled", /hello there/.test(d.getElementById("stream").textContent));

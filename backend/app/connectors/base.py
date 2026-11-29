@@ -44,6 +44,36 @@ class Action:
     external: bool = False
 
 
+@dataclass
+class PollResult:
+    """What one check of an event source found.
+
+    events: dicts for events.normalize() (type, title, content, ref, url, ts, external_id, priority, ttl, meta).
+    cursor: where to start next time (an ETag, a "since" timestamp, a history id...). Saved by the monitor.
+    wait:   the service asked us not to look again for this many seconds (e.g. GitHub's X-Poll-Interval).
+    """
+
+    events: list[dict] = field(default_factory=list)
+    cursor: dict = field(default_factory=dict)
+    wait: float = 0.0
+
+
+@dataclass
+class EventSource:
+    """Something a connection can watch for new events, checked by monitor.py (never by the agent loop).
+
+    poll(cursor) runs in a worker thread and must only READ. It returns a PollResult or raises ApiError.
+    interval is the default gap between checks; the user can lengthen it but not go below min_interval.
+    """
+
+    key: str  # unique within the connection, e.g. "notifications"
+    name: str  # what the HUD shows, e.g. "GitHub notifications"
+    poll: Callable[[dict], PollResult]
+    interval: float = 300.0
+    min_interval: float = 60.0
+    default_on: bool = True
+
+
 class Connector:
     id = ""
     name = ""
@@ -76,6 +106,17 @@ class Connector:
 
     def actions(self) -> list[Action]:
         return []
+
+    def sources(self) -> list[EventSource]:
+        """Event sources this connection offers to the monitor. Read-only by contract."""
+        return []
+
+    scopes: list[str] = []  # what the key/sign-in lets Zuvo reach, in plain words (shown before connecting)
+
+    def revoke(self, creds: dict) -> bool:
+        """Ask the service to cancel these credentials. True only when the service confirmed it.
+        Most API keys can only be revoked on the service's own website; the default says so by returning False."""
+        return False
 
     def prepare(self, creds: dict) -> dict:
         """Last chance to fill in derived values before saving (e.g. Telegram finds your chat id)."""

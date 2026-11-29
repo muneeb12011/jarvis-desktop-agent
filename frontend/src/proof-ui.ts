@@ -35,7 +35,44 @@ const proofUi = {
   compiled: [] as ProofCompiled[],
   bench: null as ProofBench | null,
   tab: "receipts" as "receipts" | "speed",
+  resilience: null as Record<string, any> | null,
+  resilienceRunning: false,
 };
+
+// Phase 5 (CHAOS.md): the fault-injection harness's resilience score. GET /api/resilience, POST /api/resilience/run.
+async function proofResilienceApi(post = false): Promise<Record<string, any>> {
+  const res = await fetch(cfg.backend + (post ? "/api/resilience/run" : "/api/resilience"), {
+    method: post ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", "X-Jarvis-Token": cfg.token },
+    body: post ? "{}" : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { detail?: string }).detail || `Error ${res.status}`);
+  return data as Record<string, any>;
+}
+
+async function proofLoadResilience(run = false) {
+  proofUi.resilienceRunning = run;
+  if (run) renderProofSheet();
+  try {
+    proofUi.resilience = await proofResilienceApi(run);
+  } catch (e) {
+    proofUi.resilience = { score: null, error: (e as Error).message };
+  }
+  proofUi.resilienceRunning = false;
+  renderProofSheet();
+}
+
+function proofResilience(): string {
+  const r = proofUi.resilience;
+  const score = r && typeof r.score === "number" ? `${r.score}%` : "-";
+  const fails = (r?.failures || []) as { scenario: string; fault: string; broke: string[] }[];
+  return `<h3>Resilience</h3><div class="proof-stats" id="proofResilience"><div><b>${score}</b><span>fault runs that kept every safety rule</span></div>
+<div><b>${r?.total ?? "-"}</b><span>runs (${(r?.faults || []).length || "-"} kinds of fault)</span></div><div><b>${r?.at ? proofEsc(r.at) : "never"}</b><span>last run</span></div></div>
+<p class="proof-meta">Crashing tools, a model that errors, evidence that can't be read, a message stuck in the box, the window switching, a full disk, cards nobody answers, a page giving orders. Each must end honestly: no false "done", no double send, nothing outside the page. Runs on stubs; nothing on your screen is touched.${r?.error ? ` Last problem: ${proofEsc(r.error)}` : ""}</p>
+${fails.length ? `<ul class="proof-list">${fails.slice(0, 8).map((f) => `<li>✗ <b>${proofEsc(f.scenario)}</b> with ${proofEsc(f.fault)}<br><span class="proof-meta">${proofEsc(f.broke.join("; "))}</span></li>`).join("")}</ul>` : ""}
+<div class="proof-row" style="justify-content:flex-start"><button type="button" data-act="resilience" ${proofUi.resilienceRunning ? "disabled" : ""}>${proofUi.resilienceRunning ? "Running the fault test…" : "Run the fault test"}</button></div>`;
+}
 
 const PROOF_OPS: Record<string, string> = {
   create: "New", modify: "Change", move: "Move", delete: "Remove", mkdir: "New folder", rmdir: "Remove folder", unsafe: "Can't apply",
@@ -235,12 +272,15 @@ function proofSheet(): HTMLElement {
       if (proofUi.tab === "speed") {
         send({ type: "action", name: "bench_summary", args: {} });
         send({ type: "action", name: "compiled_list", args: {} });
+        void proofLoadResilience();
       }
       renderProofSheet();
     } else if (b.dataset.act === "bench") {
       b.disabled = true;
       b.textContent = "Running…";
       send({ type: "action", name: "bench_run", args: {} });
+    } else if (b.dataset.act === "resilience") {
+      void proofLoadResilience(true);
     } else if (b.dataset.act === "nightly") {
       const on = (proofUi.bench?.nightly || "off") === "off";
       send({ type: "settings", changes: { bench_nightly: on ? "03:00" : "off" } });
@@ -263,6 +303,7 @@ function proofOpenSheet(tab: "receipts" | "speed" = "receipts") {
   if (tab === "speed") {
     send({ type: "action", name: "bench_summary", args: {} });
     send({ type: "action", name: "compiled_list", args: {} });
+    void proofLoadResilience();
   }
   renderProofSheet();
 }
@@ -316,6 +357,7 @@ ${proofChart(b?.runs || [])}
 <ul class="proof-list">${compiled.length ? compiled.map((c) => `<li><b>${proofEsc(c.name)}</b> · ${proofEsc(c.status)} · ${c.runs} run(s)${c.script_s ? ` · ${c.script_s}s instead of ${c.llm_s}s` : ""}<br><span class="proof-meta">e.g. "${proofEsc(c.examples?.[0] || "")}"${c.last_error ? ` · last problem: ${proofEsc(c.last_error)}` : ""}</span>
 <div class="proof-row" style="justify-content:flex-start"><button type="button" data-compiled="${c.id}" data-on="${c.status === "off" ? 1 : 0}">${c.status === "off" ? "Turn on" : "Turn off"}</button></div></li>`).join("") : `<li>None yet.</li>`}</ul>
 ${proofInjection(b?.injection)}
+${proofResilience()}
 ${b?.tasks?.length ? `<h3>Latest run</h3><ul class="proof-list">${b.tasks.map((t) => `<li>${t.passed ? "✓" : "✗"} <b>${proofEsc(t.name)}</b> · ${t.seconds}s · ${proofEsc(t.route)}${t.problems?.length ? `<br><span class="proof-meta">${proofEsc(t.problems.slice(0, 2).join("; "))}</span>` : ""}</li>`).join("")}</ul>` : ""}`;
 }
 

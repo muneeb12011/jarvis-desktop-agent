@@ -4,6 +4,7 @@ Logging: timestamped lines to stdout and to a rotating file in backend/logs.
 
 import logging
 import logging.handlers
+import sys
 
 from . import config
 
@@ -28,7 +29,8 @@ def configure_logging() -> None:
     root.addHandler(console)
 
     file_handler = logging.handlers.RotatingFileHandler(
-        LOG_DIR / "jarvis.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        # Test runs log to their own file: on the PC their fake requests in jarvis.log looked like real ones.
+        LOG_DIR / ("pytest.log" if "pytest" in sys.modules else "jarvis.log"), maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
     )
     file_handler.setFormatter(formatter)
     file_handler.addFilter(redact)

@@ -303,8 +303,8 @@ class QrCode:
                     x += 1
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges" '
-            f'role="img" aria-label="QR code"><rect width="100%" height="100%" fill="{light}"/>'
-            f'<path d="{"".join(parts)}" fill="{dark}"/></svg>'
+            f'role="img" aria-label="QR code"><rect width="100%" height="100%" fill="{light}" stroke="none"/>'
+            f'<path d="{"".join(parts)}" fill="{dark}" stroke="none"/></svg>'
         )
 
 

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-label="Zuvo: the assistant that runs your Windows PC by voice">
+  <defs>
+    <radialGradient id="orb" cx="42%" cy="38%" r="65%">
+      <stop offset="0" stop-color="#f4ffb0"/>
+      <stop offset=".35" stop-color="#c8f53a"/>
+      <stop offset="1" stop-color="#3b5a06"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#c8f53a" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#c8f53a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0d0a"/>
+      <stop offset="1" stop-color="#11140f"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" x2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".5" stop-color="#e9ffb0"/>
+      <stop offset="1" stop-color="#c8f53a"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#c8f53a" stroke-opacity=".05"/>
+    </pattern>
+    <clipPath id="typeclip"><rect x="0" y="0" width="0" height="60" class="typer"/></clipPath>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", "Inter", -apple-system, Helvetica, Arial, sans-serif; }
+    .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", monospace; }
+    .ring { transform-origin: 250px 190px; }
+    .r1 { animation: spin 14s linear infinite; }
+    .r2 { animation: spin 22s linear infinite reverse; }
+    .r3 { animation: spin 9s linear infinite; }
+    .pulse { transform-origin: 250px 190px; animation: pulse 3.2s ease-in-out infinite; }
+    .halo { transform-origin: 250px 190px; animation: halo 3.2s ease-in-out infinite; }
+    .bar { transform-origin: center; transform-box: fill-box; animation: wave 1.1s ease-in-out infinite; }
+    .cmd { opacity: 0; animation: cycle 20s infinite; }
+    .c2 { animation-delay: 4s; } .c3 { animation-delay: 8s; } .c4 { animation-delay: 12s; } .c5 { animation-delay: 16s; }
+    .caret { animation: blink 1s steps(1) infinite; }
+    .scan { animation: scan 6s ease-in-out infinite; }
+    .chip { opacity: 0; animation: rise .8s ease-out forwards; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+    @keyframes halo { 0%,100% { opacity: .55; transform: scale(1); } 50% { opacity: 1; transform: scale(1.18); } }
+    @keyframes wave { 0%,100% { transform: scaleY(.25); } 50% { transform: scaleY(1); } }
+    @keyframes cycle { 0% { opacity: 0; transform: translateY(8px); } 3%,17% { opacity: 1; transform: translateY(0); } 20%,100% { opacity: 0; transform: translateY(-8px); } }
+    @keyframes blink { 50% { opacity: 0; } }
+    @keyframes scan { 0%,100% { transform: translateX(0); opacity: 0; } 10% { opacity: .5; } 90% { opacity: .5; } 50% { transform: translateX(1150px); } }
+    @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } .cmd.c1, .chip { opacity: 1; } }
+  </style>
+
+  <rect width="1200" height="380" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="380" rx="22" fill="url(#grid)"/>
+  <rect class="scan" x="0" y="0" width="60" height="380" fill="#c8f53a" opacity="0" style="mix-blend-mode:screen" fill-opacity=".05"/>
+  <rect x=".5" y=".5" width="1199" height="379" rx="22" fill="none" stroke="#c8f53a" stroke-opacity=".18"/>
+
+  <!-- the orb: same look as the HUD -->
+  <circle class="halo" cx="250" cy="190" r="150" fill="url(#glow)"/>
+  <g class="ring r1"><circle cx="250" cy="190" r="118" fill="none" stroke="#c8f53a" stroke-opacity=".35" stroke-width="1.5" stroke-dasharray="4 10"/></g>
+  <g class="ring r2"><circle cx="250" cy="190" r="98" fill="none" stroke="#c8f53a" stroke-opacity=".55" stroke-width="2" stroke-dasharray="120 40 30 60"/></g>
+  <g class="ring r3"><path d="M250 108 a82 82 0 0 1 78 56" fill="none" stroke="#ff9a3c" stroke-width="3" stroke-linecap="round" opacity=".9"/></g>
+  <circle class="pulse" cx="250" cy="190" r="62" fill="url(#orb)"/>
+  <ellipse cx="232" cy="168" rx="18" ry="11" fill="#fff" opacity=".55"/>
+
+  <!-- voice wave under the orb -->
+  <g fill="#c8f53a" opacity=".9">
+    <rect class="bar" x="196" y="290" width="6" height="22" rx="3" style="animation-delay:-.9s"/>
+    <rect class="bar" x="208" y="290" width="6" height="22" rx="3" style="animation-delay:-.2s"/>
+    <rect class="bar" x="220" y="290" width="6" height="22" rx="3" style="animation-delay:-.6s"/>
+    <rect class="bar" x="232" y="290" width="6" height="22" rx="3" style="animation-delay:-.1s"/>
+    <rect class="bar" x="244" y="290" width="6" height="22" rx="3" style="animation-delay:-.7s"/>
+    <rect class="bar" x="256" y="290" width="6" height="22" rx="3" style="animation-delay:-.3s"/>
+    <rect class="bar" x="268" y="290" width="6" height="22" rx="3" style="animation-delay:-.8s"/>
+    <rect class="bar" x="280" y="290" width="6" height="22" rx="3" style="animation-delay:-.4s"/>
+    <rect class="bar" x="292" y="290" width="6" height="22" rx="3" style="animation-delay:-.5s"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="470" y="148" class="sans" font-size="92" font-weight="800" letter-spacing="-3" fill="url(#word)">Zuvo</text>
+  <text x="474" y="190" class="sans" font-size="23" fill="#d8dcd2">Runs your Windows PC for you. You talk, it does the work.</text>
+
+  <!-- what you can say, one after another -->
+  <g class="mono" font-size="19">
+    <rect x="470" y="222" width="680" height="52" rx="12" fill="#151912" stroke="#c8f53a" stroke-opacity=".25"/>
+    <text x="492" y="255" fill="#8f9a86">&#8250;</text>
+    <g fill="#f2f6ec">
+      <text class="cmd c1" x="514" y="255">show me tomorrow's important emails</text>
+      <text class="cmd c2" x="514" y="255">email the Nimbus and Kora founders about freelance work</text>
+      <text class="cmd c3" x="514" y="255">find 10 recruiters hiring Node.js devs on LinkedIn</text>
+      <text class="cmd c4" x="514" y="255">mujhe aaj ki zaroori emails dikhao</text>
+      <text class="cmd c5" x="514" y="255">opne gmial  &#8594;  read as "open gmail"</text>
+    </g>
+    <circle class="caret" cx="1128" cy="248" r="5" fill="#c8f53a"/>
+  </g>
+
+  <!-- what it is -->
+  <g class="sans" font-size="15" fill="#c9d0c0">
+    <g class="chip" style="animation-delay:.2s"><rect x="470" y="300" width="176" height="34" rx="17" fill="#c8f53a" fill-opacity=".08" stroke="#c8f53a" stroke-opacity=".3"/><text x="558" y="322" text-anchor="middle">Voice + text, EN / UR</text></g>
+    <g class="chip" style="animation-delay:.4s"><rect x="656" y="300" width="124" height="34" rx="17" fill="#c8f53a" fill-opacity=".08" stroke="#c8f53a" stroke-opacity=".3"/><text x="718" y="322" text-anchor="middle">60+ PC tools</text></g>
+    <g class="chip" style="animation-delay:.6s"><rect x="790" y="300" width="164" height="34" rx="17" fill="#c8f53a" fill-opacity=".08" stroke="#c8f53a" stroke-opacity=".3"/><text x="872" y="322" text-anchor="middle">Asks before it sends</text></g>
+    <g class="chip" style="animation-delay:.8s"><rect x="964" y="300" width="112" height="34" rx="17" fill="#c8f53a" fill-opacity=".08" stroke="#c8f53a" stroke-opacity=".3"/><text x="1020" y="322" text-anchor="middle">Any AI model</text></g>
+    <g class="chip" style="animation-delay:1s"><rect x="1086" y="300" width="96" height="34" rx="17" fill="#c8f53a" fill-opacity=".08" stroke="#c8f53a" stroke-opacity=".3"/><text x="1134" y="322" text-anchor="middle">Phone app</text></g>
+  </g>
+</svg>

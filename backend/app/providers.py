@@ -38,6 +38,35 @@ logger = logging.getLogger(__name__)
 # ============================================================ types
 
 
+# prompts.CACHE_BREAK: the stable part of the system prompt comes before it (cached by providers), the clock and
+# recalled memory after it. Kept here as a copy so this module doesn't import prompts.
+CACHE_BREAK = "\n\n<!-- dynamic -->\n"
+
+
+def _plain(system: str) -> str:
+    return system.replace(CACHE_BREAK, "\n\n")
+
+
+def _anthropic_system(system: str) -> list[dict] | str:
+    """System as blocks with a cache point after the stable part: later steps reuse the tools and the rules."""
+    head, sep, tail = system.partition(CACHE_BREAK)
+    if not sep:
+        return system
+    blocks: list[dict] = [{"type": "text", "text": head, "cache_control": {"type": "ephemeral"}}]
+    if tail.strip():
+        blocks.append({"type": "text", "text": tail})
+    return blocks
+
+
+def _cache_last_message(messages: list[dict]) -> list[dict]:
+    """Mark the newest message so the next step of the same task reuses everything before it."""
+    if messages and isinstance(messages[-1].get("content"), list) and messages[-1]["content"]:
+        last = messages[-1]["content"][-1]
+        if isinstance(last, dict) and last.get("type") in ("text", "image", "tool_result", "tool_use") and (last.get("type") != "text" or last.get("text")):
+            messages[-1]["content"][-1] = {**last, "cache_control": {"type": "ephemeral"}}
+    return messages
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -366,7 +395,7 @@ class GeminiProvider:
                 else min(config.LLM_FAST_FAIL_SECONDS, config.LLM_TIMEOUT_SECONDS)
             )
             payload: dict[str, Any] = {
-                "systemInstruction": {"parts": [{"text": system}]},
+                "systemInstruction": {"parts": [{"text": _plain(system)}]},
                 "contents": self._contents(messages, model),
             }
             if decls:
@@ -480,7 +509,7 @@ class OpenAIProvider:
         return bool(self.api_key) or local
 
     def _messages(self, system: str, messages: list[dict]) -> list[dict]:
-        out: list[dict] = [{"role": "system", "content": system}]
+        out: list[dict] = [{"role": "system", "content": _plain(system)}]
         for m in messages:
             if m["role"] == "user":
                 if m.get("image_b64") and self.supports_vision:
@@ -748,8 +777,8 @@ class AnthropicProvider:
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": config.ANTHROPIC_MAX_TOKENS,
-            "system": system,
-            "messages": self._messages(messages),
+            "system": _anthropic_system(system),
+            "messages": _cache_last_message(self._messages(messages)),
         }
         if tools:
             specs = []
@@ -900,7 +929,7 @@ class OllamaProvider:
         return True
 
     def _messages(self, system: str, messages: list[dict]) -> list[dict]:
-        out: list[dict] = [{"role": "system", "content": system}]
+        out: list[dict] = [{"role": "system", "content": _plain(system)}]
         for m in messages:
             if m["role"] == "user":
                 out.append({"role": "user", "content": m.get("text") or ""})

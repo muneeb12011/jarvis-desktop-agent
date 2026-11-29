@@ -38,7 +38,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import capabilities, config, guard, outbox, policy, provenance
+from . import capabilities, config, guard, mailsense, outbox, policy, provenance, recipients
 from .autonomy import HardConfirm
 
 logger = logging.getLogger(__name__)
@@ -68,12 +68,12 @@ _EXEC_EXT = re.compile(r"\.(exe|msi|msix|bat|cmd|com|ps1|psm1|vbs|vbe|js|jse|wsf
 _SHELLISH = {"git_commit", "git_pull", "git_branch", "git_init", "vscode_new_project", "run_skill", "start_background_job", "start_team", "ai_agent_control", "run_routine"}
 # finish_comment / post_approved_comment are left out on purpose, as in guard.HIGH_IMPACT (your choice, 2026-11-26):
 # the batch approval (approve_comments, which is here) already showed every comment's exact text.
-_SEND = ({"git_push", "approve_comments", "draft_outreach", "alert_phone"} | set(policy.OUTWARD)) - {"post_approved_comment", "finish_comment"}
+_SEND = ({"git_push", "approve_comments", "draft_outreach", "alert_phone", "attach_file"} | set(policy.OUTWARD)) - {"post_approved_comment", "finish_comment"}
 _DELETE = {"delete_skill", "delete_routine", "delete_workspace", "forget", "forget_about", "forget_lesson"}
 _SETTINGS = {
     "jarvis_settings", "save_locations", "headsup", "set_lead_profile", "create_routine", "toggle_routine",
     "save_last_task_as_skill", "reload_integrations", "update_profile", "remember", "remember_about", "take_note",
-    "add_commitment",
+    "add_commitment", "watch_feed", "watch_page", "unwatch", "save_fact", "research_topic", "save_application_item",
 }
 _OVERWRITE = {"code_edit", "enter_rows"}
 
@@ -145,9 +145,13 @@ class Decision:
     refusal: str | None = None  # the message when denied
     klass: str = ""
     sources: list[dict] = field(default_factory=list)
+    extend: Any = None  # capabilities.Extension: approving the card widens the task's token (scope.extend)
+    stop: bool = False  # the task stops after this refusal (a scope mismatch, SCOPE-LOCK.md)
 
     def attrs(self) -> dict:
         out: dict = {"policy": self.action, "policy_rule": self.rule}
+        if self.stop:
+            out["task_stopped"] = True
         if self.klass:
             out["policy_class"] = self.klass
         if self.sources:
@@ -199,6 +203,15 @@ def _join(reason: str | None, extra: str) -> HardConfirm:
     return HardConfirm(f"{reason}\n{extra}" if reason else extra)
 
 
+def _widen(cap, grant: dict, why: str, reason: str | None) -> Decision:
+    """A call outside the token: one approval card (HardConfirm, so autonomy can't skip it) that would widen it.
+    Declining stops the task (agent.py)."""
+    ext = capabilities.offer(cap, grant)
+    card = (f"This is outside what you allowed for this task: {why}.\n"
+            f"Allow Zuvo to {capabilities.describe(grant)} for the rest of this task? If not, the task stops.")
+    return Decision(APPROVE, "scope.extend", _join(reason, card), klass="scope", extend=ext)
+
+
 def decide(
     tool: Any,
     args: dict,
@@ -219,8 +232,13 @@ def decide(
                 f"Not done: that would change {hit}, part of Zuvo's own safety checks. Zuvo never edits those; "
                 "change them yourself in a code editor if you mean to.")))
         d = _decide(tool, args or {}, own_reason, taint, ledger, cap, automated)
-        if d.action != DENY and enabled() and name in _SCREEN_SENDS:
+        if d.action != DENY and d.extend is None and enabled() and name in _SCREEN_SENDS:
             d = _review(name, args or {}, sent, d)
+        if d.action != DENY and d.extend is None and enabled() and name in mailsense.CHECKED:
+            # Personal emails to founders/recruiters: right name, no filler, no repeats, checked before the card.
+            why = mailsense.refusal(name, args or {})
+            if why:
+                d = Decision(DENY, "email.check", refusal=why, klass="send", sources=d.sources)
         return _log(name, d)
     except Exception:
         logger.exception("policy engine failed on %s; refusing to be safe", name)
@@ -229,11 +247,17 @@ def decide(
 
 # Zuvo's own safety code and its records: the policy engine, guard, tool policy, capabilities and scope gate,
 # provenance, verifier and proof judge, audit log, click grounding and calibration, the outbox review, the
-# mouse/keyboard module and the screen lease. No tool call may write, move, delete or run a command on them.
+# mouse/keyboard module, the screen lease, action contracts and their sent-message keys, the replay log and its
+# regression tests, and the fault harness with its score. No tool call may write, move, delete or run a command on them.
 SAFETY_FILES = frozenset({
     "policy_engine.py", "policy.py", "guard.py", "capabilities.py", "provenance.py", "verify.py", "proof_judge.py",
     "audit.py", "grounding.py", "calibrate.py", "outbox.py", "actuator.py", "screen_lease.py",
-    "audit.key", "audit_log.jsonl", "calibration.json",
+    "contracts.py", "replay.py", "chaos.py", "test_regressions.py", "recipients.py", "contacted.json",
+    "mailsense.py", "emailed.json", "typofix.py",
+    "events.py", "monitor.py", "github_watch.py", "watches.py", "alerts.py", "intel_api.py", "connections_state.json",
+    "comms_watch.py", "correlate.py", "chrome.py", "standing_prefs.py", "standing_prefs.json",
+    "intel_alerts.json", "constraints.py", "active_rules.json", "experience.json", "echo.py", "screen.py",
+    "audit.key", "audit_log.jsonl", "calibration.json", "sent_keys.json", "replay.db", "resilience.json",
 })
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _READ_ONLY_TOOLS = ("read_file", "list_dir", "code_read", "code_search", "code_map", "find_files", "search_files")
@@ -254,6 +278,8 @@ def _touches_safety_code(tool: Any, args: dict) -> str:
     for v in _strings(args):
         low = v.replace("\\", "/").lower()
         base = low.rstrip("/").rsplit("/", 1)[-1]
+        if "tests/regressions/" in low and low.endswith(".json"):
+            return "a regression test (tests/regressions)"
         if base in SAFETY_FILES:
             try:
                 full = os.path.abspath(os.path.expandvars(os.path.expanduser(v)))
@@ -297,8 +323,16 @@ def _decide(tool, args, own_reason, taint, ledger, cap, automated) -> Decision:
     label = name.replace("_", " ")
     # 1. The capability itself.
     why = capabilities.valid(cap)
+    if why == "capability used up" and capabilities.lock_on() and not automated:
+        # The action budget is spent: only you can add more (one card), never the model.
+        grant = {"more": capabilities.MORE_ACTIONS}
+        reason0, blocked0 = _legacy(tool, args, own_reason, taint, automated)
+        if blocked0:
+            return Decision(DENY, _block_rule(blocked0), reason0, blocked0)
+        return _widen(cap, grant, f"this task has used all {cap.cap.max_actions} actions you allowed", reason0)
     if why:
-        return Decision(DENY, "capability.invalid", refusal=f"I can't do that: {why}. Please ask again.")
+        return Decision(DENY, "capability.invalid", refusal=f"I can't do that: {why}. Please ask again.",
+                        stop=capabilities.lock_on())
     # 2. The existing guard and tool policy (lockdown, your own block rules) come first among the refusals.
     reason, blocked = _legacy(tool, args, own_reason, taint, automated)
     if blocked:
@@ -309,10 +343,21 @@ def _decide(tool, args, own_reason, taint, ledger, cap, automated) -> Decision:
     looks = policy.is_read_only(tool) or (name == "run_powershell" and not _risky_shell(tool, args))
     out = capabilities.check(cap, tool, args, looks)
     if out:
+        lock = capabilities.lock_on()
+        grant = getattr(out, "grant", None)
+        pushed = bool(taint.suspicious) or (ledger is not None and any(
+            d.trust in (provenance.UNTRUSTED, provenance.LOW) for d in ledger.derived(args)))
+        if lock and grant and not automated and not pushed:
+            return _widen(cap, grant, str(out), reason)
+        extra = ""
+        if lock and grant and pushed:
+            extra = " (outside content asked for this, so I won't offer to widen it)"
         return Decision(
             DENY,
             "capability.scope",
-            refusal=f"Not done: {out}. If you want me to {label}, ask for it directly.",
+            refusal=(f"Not done, and I stopped this task: {out}{extra}. If you want me to {label}, ask for it directly."
+                     if lock else f"Not done: {out}. If you want me to {label}, ask for it directly."),
+            stop=lock,
         )
     klass = classify(tool, args)
     if not klass or ledger is None:
@@ -385,9 +430,22 @@ def _review(name: str, args: dict, sent: outbox.Outbox | None, d: Decision) -> D
     """A message to a real person through a messaging app: always a card with the recipient and exact text,
     and a duplicate warning when this request already typed or sent it (outbox.py)."""
     window = capabilities.FOREGROUND()
-    card = outbox.review(name, args, sent, window, _element_name(args) if name == "click_element" else "")
+    el = _element_name(args) if name == "click_element" else ""
+    who = ""
+    if outbox.is_messaging(window):
+        # Who the chat on screen is with, checked in code before a personal message is typed or sent: the
+        # greeting must match that person, nobody already messaged gets outreach again, and no message goes to
+        # a second person (recipients.py; Zuvo typed into the wrong chat on the PC, 2026-11-29).
+        text = str(args.get("text", "")) if name == "type_text" else (outbox.send_text(name, args, sent, window, el) or "")
+        if text and recipients.looks_personal(text):
+            refusal, who = recipients.check(text, window)
+            if refusal:
+                return Decision(DENY, "outreach.recipient", refusal=refusal, klass="send", sources=d.sources)
+    card = outbox.review(name, args, sent, window, el)
     if not card:
         return d
+    if who:
+        card = card.replace("To: ", f"To: {who}, in ", 1)
     rule = "outreach.duplicate" if ("ALREADY SENT" in card or card.startswith("I already")) else "outreach.review"
     extra = _keep(d.reason) if d.action == APPROVE else None
     return Decision(APPROVE, rule, HardConfirm(f"{card}\n{extra}" if extra else card), klass="send", sources=d.sources)

@@ -11,8 +11,9 @@
  * - Tray icon; closing the window hides it instead of quitting.
  */
 
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, session, shell, Tray } from "electron";
+import { app, BrowserWindow, crashReporter, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, session, shell, Tray } from "electron";
 import * as dotenv from "dotenv";
+import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { pathToFileURL } from "url";
@@ -178,6 +179,25 @@ function createTray() {
   tray.on("click", () => (win?.isVisible() ? win.hide() : showHud()));
 }
 
+/* Crash reports (LAUNCH.md): Electron's own crash dumps stay on this PC (nothing is uploaded), and an unexpected
+ * error in this process is written to <data>\crashes so it can be attached to a bug report by the user. */
+crashReporter.start({ uploadToServer: false, compress: true });
+function crashDir(): string {
+  const base = runtime ? runtime.dataDir : path.join(app.getPath("userData"));
+  const dir = path.join(base, "crashes");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* read-only: nowhere to write */ }
+  return dir;
+}
+function writeCrash(kind: string, err: unknown) {
+  try {
+    const e = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack || ""}` : String(err);
+    const text = `Zuvo ${app.getVersion()} (${process.platform} ${os.release()})\n${new Date().toISOString()}\n${kind}\n\n${e}\n`;
+    fs.writeFileSync(path.join(crashDir(), `hud-${Date.now()}.txt`), text.replace(/(sk-[\w-]{8})[\w-]+|(AIza[\w-]{6})[\w-]+/g, "$1$2***"));
+  } catch { /* never crash while writing a crash report */ }
+}
+process.on("uncaughtException", (err) => { writeCrash("uncaughtException", err); console.error(err); });
+process.on("unhandledRejection", (err) => { writeCrash("unhandledRejection", err); console.error(err); });
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -282,20 +302,24 @@ ipcMain.on("hud:openExternal", (e, url: string) => {
   if (fromHud(e) && typeof url === "string" && /^https:\/\/[\w.-]+\//.test(url)) void shell.openExternal(url);
 });
 
-/** Auto-update for installed builds: set JARVIS_UPDATE_URL in %APPDATA%\Jarvis\.env to a folder holding
- * the latest.yml and installer that `npm run dist` produces (any static host works). */
+/** Auto-update for installed builds. By default it checks the GitHub releases named in package.json "publish"
+ * (electron-builder writes that into app-update.yml). JARVIS_UPDATE_URL in %APPDATA%\Jarvis\.env points it at
+ * any other folder holding the latest.yml and installer that `npm run dist` makes; JARVIS_UPDATE_URL=off stops it. */
 function checkForUpdates(rt: Runtime) {
-  if (!rt.updateUrl) return;
+  if ((rt.updateUrl || "").toLowerCase() === "off") return;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { autoUpdater } = require("electron-updater");
-    autoUpdater.setFeedURL({ provider: "generic", url: rt.updateUrl });
+    if (rt.updateUrl) autoUpdater.setFeedURL({ provider: "generic", url: rt.updateUrl });
+    else if (!fs.existsSync(path.join(process.resourcesPath, "app-update.yml"))) return;
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.on("update-downloaded", (info: { version: string }) => {
       new Notification({ title: "Zuvo update ready", body: `Version ${info.version} installs when Zuvo restarts.` }).show();
     });
     autoUpdater.on("error", (err: Error) => console.log(`[update] ${err.message}`));
-    void autoUpdater.checkForUpdates();
+    void autoUpdater.checkForUpdates().catch((err: Error) => console.log(`[update] ${err.message}`));
+    // Once a day too, for a PC that stays on for weeks.
+    setInterval(() => void autoUpdater.checkForUpdates().catch(() => undefined), 24 * 3600 * 1000).unref?.();
   } catch (err) {
     console.log(`[update] unavailable: ${(err as Error).message}`);
   }

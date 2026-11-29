@@ -653,9 +653,17 @@ el.timers.addEventListener("click", (e) => {
 let confirmId: string | null = null;
 let confirmAnim: Animation | null = null;
 
-function openConfirm(id: string, reason: string, timeout: number) {
+const ALLOW_LABEL = el.allowBtn.textContent || "Allow";
+const DENY_LABEL = el.denyBtn.textContent || "Deny";
+
+// kind "scope": the task wants to go outside what you allowed (SCOPE-LOCK.md). Allow widens it for the rest of
+// this task only; No stops the task.
+function openConfirm(id: string, reason: string, timeout: number, kind?: string) {
   confirmId = id;
   el.confirmReason.textContent = reason;
+  el.allowBtn.textContent = kind === "scope" ? "Allow for this task" : ALLOW_LABEL;
+  el.denyBtn.textContent = kind === "scope" ? "No, stop the task" : DENY_LABEL;
+  el.confirm.classList.toggle("scope", kind === "scope");
   el.confirm.hidden = false;
   closeSettings();
   void setLayout("panel");
@@ -757,6 +765,7 @@ function speak(text: string, then?: () => void) {
     then?.();
     return;
   }
+  noteSaid(text); // so his own voice from the speakers isn't taken for yours (echo-guard.ts)
   sentenceQueue.push(...splitSentences(text));
   if (then) afterSpeech = then;
   if (!speaking) void drainSpeech();
@@ -916,7 +925,36 @@ const vad = {
   barge: false,
   preroll: [] as Float32Array[],
   chunks: [] as Float32Array[],
+  levelSum: 0,
+  levelN: 0,
 };
+
+// ------------------------------------------------------------------ near-voice gate
+//
+// On the PC, Talk mode and the quiet follow-up window after each spoken reply took in people talking in the room
+// ("Hey mom, hey", "I'm going to go through the budget of the day") and Zuvo answered them. A voice across the room
+// reaches the mic much quieter than yours does. Zuvo learns how loud YOUR voice is from requests you clearly made
+// to him (the mic button, or "Zuvo, ..."), and in those open-mic moments only takes speech near that level.
+const NEAR_RATIO = 0.4; // about 8 dB quieter than your usual voice = someone else, farther away
+function readNumber(key: string): number {
+  try { return Number(localStorage.getItem(`jarvis.${key}`)) || 0; } catch { return 0; }
+}
+let myVoice = readNumber("myVoiceLevel");
+let followWindow = false; // the quiet window that opens after a spoken reply
+
+function learnMyVoice(level: number) {
+  if (!(level > 0)) return;
+  myVoice = myVoice ? myVoice * 0.8 + level * 0.2 : level;
+  try { localStorage.setItem("jarvis.myVoiceLevel", String(Math.round(myVoice * 100000) / 100000)); } catch { /* none */ }
+}
+
+/** Should a finished clip at this loudness be transcribed? Explicit listening always is. */
+function nearEnough(level: number, mode: string): boolean {
+  const open = talkUi.on || followWindow || mode === "barge";
+  if (!open || mode === "wake") return true; // the wake word itself is the check there
+  if (myVoice > 0) return level >= myVoice * NEAR_RATIO;
+  return !followWindow || level >= Math.max(0.03, vad.floor * 6); // not learned yet: the follow-up window needs a close voice
+}
 
 /** Tell the backend someone is talking, so a speech model that was unloaded to save memory is back by the time they finish. */
 let lastWarm = -1e9;
@@ -961,6 +999,8 @@ function stopMic() {
 }
 
 function resetVad() {
+  vad.levelSum = 0;
+  vad.levelN = 0;
   vad.inSpeech = false;
   vad.loudFrames = 0;
   vad.silenceMs = 0;
@@ -1017,6 +1057,7 @@ function onAudio(buf: Float32Array) {
   }
 
   vad.chunks.push(buf);
+  if (rms > threshold * 0.75) { vad.levelSum += rms; vad.levelN++; } // how loud the voice itself is
   vad.speechMs += frameMs;
   vad.silenceMs = rms < threshold * 0.75 ? vad.silenceMs + frameMs : 0;
   const maxMs = ear === "command" ? 20000 : 8000;
@@ -1026,8 +1067,17 @@ function onAudio(buf: Float32Array) {
     const chunks = vad.chunks;
     const spoken = vad.speechMs - vad.silenceMs;
     const barge = vad.barge;
+    const level = vad.levelN ? vad.levelSum / vad.levelN : 0;
     resetVad();
-    if (spoken > (talkUi.on ? 500 : 350)) void transcribe(chunks, micCtx.sampleRate, barge ? "barge" : ear);
+    const mode = barge ? "barge" : ear;
+    if (spoken > (talkUi.on ? 500 : 350)) {
+      if (!nearEnough(level, mode)) {
+        console.log(`[near] ignored a far voice (level ${level.toFixed(4)}, yours ${myVoice.toFixed(4)})`);
+        if (talkUi.on && barge) talkDuck(false);
+        return;
+      }
+      void transcribe(chunks, micCtx.sampleRate, mode, level);
+    }
   }
 }
 
@@ -1052,7 +1102,7 @@ function encodeWav(chunks: Float32Array[], rate: number): Blob {
 
 let sttInFlight = 0;
 
-async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "barge") {
+async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "barge", level = 0) {
   if (mode === "command") setState("thinking", "Transcribing");
   sttInFlight++;
   let text = "";
@@ -1075,6 +1125,15 @@ async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "bar
     if (mode === "command") addMsg("error", `Speech recognition failed: ${(err as Error).message}`);
   } finally {
     sttInFlight--;
+  }
+
+  if (text && isOwnEcho(text)) {
+    // Zuvo's own reply heard through the microphone: never an instruction (it used to make up requests).
+    console.log(`[echo] ignored own voice: ${text.slice(0, 80)}`);
+    if (mode === "barge") { if (talkUi.on) talkDuck(false); return; }
+    if (talkUi.on) { talkAfterReply(); return; }
+    if (mode === "command") { endCommandWindow(); setState(busy ? "thinking" : "idle"); }
+    return;
   }
 
   if (mode === "barge") {
@@ -1101,6 +1160,9 @@ async function transcribe(chunks: Float32Array[], rate: number, mode: Ear | "bar
     }
     return;
   }
+
+  if (text && ((mode === "command" && !followWindow && !talkUi.on) || (mode === "wake" && WAKE.test(text)) ||
+      (talkUi.on && level >= Math.max(myVoice * 0.8, vad.floor * 8)))) learnMyVoice(level); // a clearly close voice
 
   if (mode === "command") {
     endCommandWindow();
@@ -1157,6 +1219,7 @@ async function openCommandWindow(opts: { quiet?: boolean; seconds?: number } = {
   stopSpeaking();
   if (!(await startMic())) return;
   ear = "command";
+  followWindow = !!opts.quiet && !talkUi.on && (opts.seconds ?? 7) <= 10; // the window after a spoken reply
   commandDeadline = performance.now() + (opts.seconds ?? 7) * 1000;
   el.micBtn.classList.add("live");
   if (!opts.quiet) chime(660);
@@ -1165,6 +1228,7 @@ async function openCommandWindow(opts: { quiet?: boolean; seconds?: number } = {
 
 function endCommandWindow() {
   if (ear !== "command") return;
+  followWindow = false;
   ear = wakeEnabled ? "wake" : "off";
   el.micBtn.classList.remove("live");
   if (ear === "off" && sttInFlight === 0 && !talkUi.on) stopMic();
@@ -1814,6 +1878,7 @@ function handle(m: any) {
       if (m.brain_setup) renderBrainSetup(m.brain_setup, m.brains);
       renderAutonomy(m.autonomy);
       renderLessons(m.lessons);
+      renderLearning(m.learning);
       renderMemories(m.memories);
       renderSkills(m.skills);
       renderRecall(m.screen_recall);
@@ -1863,7 +1928,7 @@ function handle(m: any) {
       showPlan(m.steps ?? [], m.current ?? 0);
       break;
     case "confirm_request":
-      openConfirm(m.id, m.reason, m.timeout ?? 60);
+      openConfirm(m.id, m.reason, m.timeout ?? 60, m.kind);
       break;
     case "confirm_closed":
       closeConfirm(m.id);
@@ -1885,7 +1950,7 @@ function handle(m: any) {
       bridge.show();
       bridge.notify(assistantName, m.text);
       if (m.kind === "timer") { chime(988); setTimeout(() => chime(1318), 220); }
-      speak(m.text);
+      if (m.speak !== false) speak(m.text); // intelligence alerts and /api/notify can ask to stay silent
       break;
     case "reminders":
       reminders = m.items ?? [];
@@ -1976,6 +2041,12 @@ function handle(m: any) {
     case "lessons":
       renderLessons(m.items);
       break;
+    case "learning":
+      renderLearning(m);
+      break;
+    case "speech_stop":
+      stopSpeaking();
+      break;
     case "skills":
       renderSkills(m);
       break;
@@ -1997,6 +2068,7 @@ function handle(m: any) {
     case "language":
     case "talk_done":
     case "talk_error":
+    case "talk_ignored":
       talkHandle(m);
       break;
     case "rejected":

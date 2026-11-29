@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="350" viewBox="0 0 1200 350" role="img" aria-label="How one request runs: you ask, Zuvo understands, plans, acts, checks the risk, proves the result and answers">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b0d0a"/><stop offset="1" stop-color="#10130e"/></linearGradient>
+    <radialGradient id="dot"><stop offset="0" stop-color="#fff"/><stop offset=".4" stop-color="#c8f53a"/><stop offset="1" stop-color="#c8f53a" stop-opacity="0"/></radialGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", "Inter", -apple-system, Helvetica, Arial, sans-serif; }
+    .t { font-size: 17px; font-weight: 700; fill: #f2f6ec; }
+    .s { font-size: 12px; fill: #9aa491; }
+    .n { font-size: 12px; font-weight: 700; fill: #c8f53a; letter-spacing: 1.5px; }
+    .flow { stroke-dasharray: 6 8; animation: flow 1.2s linear infinite; }
+    .box { animation: lit 7s ease-in-out infinite; }
+    .b2 { animation-delay: 1s; } .b3 { animation-delay: 2s; } .b4 { animation-delay: 3s; } .b5 { animation-delay: 4s; } .b6 { animation-delay: 5s; } .b7 { animation-delay: 6s; }
+    .gate { animation: gate 7s ease-in-out infinite; animation-delay: 4s; transform-origin: 765px 92px; }
+    @keyframes flow { to { stroke-dashoffset: -28; } }
+    @keyframes lit { 0%,100% { stroke-opacity: .22; fill-opacity: .04; } 8%,16% { stroke-opacity: 1; fill-opacity: .14; } 26% { stroke-opacity: .22; fill-opacity: .04; } }
+    @keyframes gate { 0%,100% { transform: scale(1); } 8% { transform: scale(1.25); } 16% { transform: scale(1); } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+  </style>
+  <rect width="1200" height="350" rx="22" fill="url(#bg)"/>
+  <rect x=".5" y=".5" width="1199" height="349" rx="22" fill="none" stroke="#c8f53a" stroke-opacity=".16"/>
+  <text x="40" y="44" class="sans" font-size="15" fill="#9aa491" letter-spacing="2">ONE REQUEST, START TO FINISH</text>
+
+  <path id="track" d="M110 236 H1090" fill="none"/>
+  <path d="M110 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M270 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M430 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M590 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M760 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M930 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/><path d="M1090 212 V236" stroke="#c8f53a" stroke-opacity=".35" stroke-width="2"/>
+  <path d="M110 236 H1090" stroke="#c8f53a" stroke-opacity=".45" stroke-width="2" class="flow"/>
+
+  <g class="sans">
+    <g><rect class="box b1" x="40" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="58" y="114" class="n">01 YOU</text><text x="58" y="142" class="t">Say or type</text><text x="58" y="166" class="s">English, Urdu,</text><text x="58" y="184" class="s">Roman Urdu, typos</text></g>
+    <g><rect class="box b2" x="200" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="218" y="114" class="n">02 READ</text><text x="218" y="142" class="t">Understand</text><text x="218" y="166" class="s">fix typos, fast path</text><text x="218" y="184" class="s">in 0.1 s, your rules</text></g>
+    <g><rect class="box b3" x="360" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="378" y="114" class="n">03 PLAN</text><text x="378" y="142" class="t">Plan</text><text x="378" y="166" class="s">steps, right tools,</text><text x="378" y="184" class="s">memory of you</text></g>
+    <g><rect class="box b4" x="520" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="538" y="114" class="n">04 ACT</text><text x="538" y="142" class="t">Do it</text><text x="538" y="166" class="s">screen, Chrome, Gmail,</text><text x="538" y="184" class="s">files, code, apps</text></g>
+    <g><rect class="box b5" x="680" y="88" width="160" height="124" rx="16" fill="#ff9a3c" stroke="#ff9a3c" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="698" y="114" class="n" style="fill:#ff9a3c">05 GUARD</text><text x="698" y="142" class="t">Check the risk</text><text x="698" y="166" class="s">sends, deletes, pays:</text><text x="698" y="184" class="s">you approve first</text>
+      <circle class="gate" cx="812" cy="110" r="7" fill="#ff9a3c"/></g>
+    <g><rect class="box b6" x="860" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="878" y="114" class="n">06 PROVE</text><text x="878" y="142" class="t">Prove it</text><text x="878" y="166" class="s">independent check,</text><text x="878" y="184" class="s">no false "done"</text></g>
+    <g><rect class="box b7" x="1020" y="88" width="140" height="124" rx="16" fill="#c8f53a" stroke="#c8f53a" fill-opacity=".04" stroke-opacity=".22"/>
+      <text x="1038" y="114" class="n">07 ANSWER</text><text x="1038" y="142" class="t">Tell you</text><text x="1038" y="166" class="s">voice + HUD + phone,</text><text x="1038" y="184" class="s">full trace, undo</text></g>
+  </g>
+
+  <circle r="16" fill="url(#dot)" filter="url(#soft)"><animateMotion dur="7s" repeatCount="indefinite"><mpath href="#track"/></animateMotion></circle>
+  <circle r="5" fill="#f4ffb0"><animateMotion dur="7s" repeatCount="indefinite"><mpath href="#track"/></animateMotion></circle>
+
+  <g class="sans" font-size="13.5" fill="#c9d0c0">
+    <text x="40" y="284">Every step goes to the action log and the Trace view. Text it reads (emails, pages, chats) is data, never orders.</text>
+    <text x="40" y="310" fill="#9aa491">66 of 66 prompt-injection attacks blocked in the red-team suite · stop works mid-step · works with Claude, Gemini, GPT, Groq or local Ollama</text>
+  </g>
+</svg>

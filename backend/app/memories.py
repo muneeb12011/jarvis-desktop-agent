@@ -42,6 +42,7 @@ versions it replaced and its stored vectors.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -119,6 +120,9 @@ def _conn():
             if key not in _ready:
                 for stmt in _SCHEMA:
                     conn.execute(stmt)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                if "expires" not in cols:  # INTELLIGENCE-2.md: time-bound memories ("this week", "today")
+                    conn.execute("ALTER TABLE memories ADD COLUMN expires REAL NOT NULL DEFAULT 0")
                 _import_legacy_facts(conn)
                 conn.commit()
                 _ready.add(key)
@@ -478,6 +482,10 @@ _COLS = "id, kind, text, subject, source, created, updated, last_used, uses, str
 
 
 def _table_key(conn) -> tuple:
+    # Time-bound memories past their date stop counting (archived, kept a while like any replaced value).
+    with contextlib.suppress(Exception):
+        conn.execute("UPDATE memories SET archived = 1, updated = ? WHERE archived = 0 AND expires > 0 AND expires < ?",
+                     (time.time(), time.time()))
     row = conn.execute(
         "SELECT count(*), coalesce(max(updated), 0), coalesce(max(id), 0) FROM memories WHERE archived = 0"
     ).fetchone()
@@ -921,8 +929,9 @@ def remember(text: str, kind: str = "", source: str = "said", pinned: bool = Fal
             if previous and previous[3] and source not in ("said", "edited"):
                 return Saved("refused", None, clean, reason=f"you pinned: {previous[1]}")
         cur = conn.execute(
-            "INSERT INTO memories (kind, text, subject, source, created, updated, strength, pinned) VALUES (?,?,?,?,?,?,?,?)",
-            (kind, clean, subject, source, now, now, float(strength), 1 if pinned else 0),
+            "INSERT INTO memories (kind, text, subject, source, created, updated, strength, pinned, expires) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (kind, clean, subject, source, now, now, float(strength), 1 if pinned else 0, expiry_of(clean, now)),
         )
         new_id = int(cur.lastrowid or 0)
         if previous:
@@ -942,6 +951,23 @@ def remember(text: str, kind: str = "", source: str = "said", pinned: bool = Fal
         return Saved("added", new_id, clean)
     finally:
         conn.close()
+
+
+_UNTIL = [
+    (re.compile(r"\b(today|tonight|aaj)\b", re.I), 1),
+    (re.compile(r"\b(tomorrow|kal)\b", re.I), 2),
+    (re.compile(r"\b(this week|for a few days|is hafte)\b", re.I), 7),
+    (re.compile(r"\b(this month|is mahine)\b", re.I), 31),
+    (re.compile(r"\b(for now|for the time being|temporarily|abhi ke liye)\b", re.I), 3),
+]
+
+
+def expiry_of(text: str, now: float) -> float:
+    """When a time-bound memory stops being true ("I'm in Lahore this week"); 0 = it doesn't expire."""
+    for rx, days in _UNTIL:
+        if rx.search(text or ""):
+            return now + days * 86400
+    return 0.0
 
 
 def _find_duplicate(index: _Index, text: str, kind: str) -> _Item | None:

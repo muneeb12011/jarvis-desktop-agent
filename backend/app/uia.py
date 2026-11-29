@@ -93,7 +93,36 @@ def _overlaps(a: tuple[int, int, int, int], b: tuple[int, int, int, int], min_px
     return min(a[2], b[2]) - max(a[0], b[0]) >= min_px and min(a[3], b[3]) - max(a[1], b[1]) >= min_px
 
 
-def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> list[Element]:
+# Controls that finish or back out of what's on screen. On a busy page (LinkedIn's connection list) the walk used to
+# stop at 90 controls in page order, before the message box at the end of the page: its Send and Close buttons never
+# got a number, so Zuvo guessed pixels. Now more of the page is walked and these always keep a number.
+import re as _re
+
+_KEY_NAMES = _re.compile(
+    r"^(send|send now|send message|post|reply|submit|ok|okay|done|next|continue|save|close|close your .*|"
+    r"dismiss|cancel|discard|back|search|message|message .*|send a message.*|close conversation.*|"
+    r"bhejo|bhejein|بھیجیں)$", _re.I)
+
+
+def prioritise(found: list[Element], limit: int, tail: int = 30) -> list[Element]:
+    """At most `limit` controls, renumbered from 1: key buttons and text boxes first, then the end of the page
+    (pop-ups and message boxes), then the rest in page order. They're listed in page order."""
+    n = len(found)
+    if n > limit:
+        key = [i for i, e in enumerate(found) if _KEY_NAMES.match(e.name or "") or e.control_type in ("Edit", "ComboBox")]
+        chosen: list[int] = []
+        seen: set[int] = set()
+        for i in key + list(range(max(0, n - tail), n)) + list(range(n)):
+            if i not in seen:
+                seen.add(i)
+                chosen.append(i)
+            if len(chosen) >= limit:
+                break
+        found = [found[i] for i in sorted(chosen)]
+    return [Element(k + 1, e.name, e.control_type, e.rect, e.aid) for k, e in enumerate(found)]
+
+
+def interactive_elements(max_elements: int = 110, time_budget: float = 3.0, scan: int = 320) -> list[Element]:
     if not IS_WINDOWS:
         return []
     try:
@@ -119,7 +148,7 @@ def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> li
         walker = getattr(root, "iter_descendants", None)
         nodes = walker() if walker else root.descendants()
         for info in nodes:
-            if time.monotonic() > deadline or len(out) >= max_elements:
+            if time.monotonic() > deadline or len(out) >= scan:
                 break
             try:
                 ctype = info.control_type
@@ -149,7 +178,7 @@ def interactive_elements(max_elements: int = 90, time_budget: float = 2.5) -> li
     except Exception:
         # Logged loudly: without UI Automation, clicks fall back to pixel guesses.
         logger.warning("UI Automation walk failed", exc_info=True)
-    return out
+    return prioritise(out, max_elements)
 
 
 def element_at(x: int, y: int) -> Element | None:
@@ -185,6 +214,39 @@ def focused_value() -> str | None:
         if el is None or el.CurrentIsPassword:
             return None
         return str(get_elem_interface(el, "Value").CurrentValue or "")
+    except Exception:
+        return None
+
+
+def focused_element():
+    """The element with keyboard focus (a UI Automation element), or None. Kept to read its text again later."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        from pywinauto.uia_defines import IUIA
+
+        el = IUIA().get_focused_element()
+        return None if el is None or el.CurrentIsPassword else el
+    except Exception:
+        return None
+
+
+def value_of(el) -> str | None:
+    """The text a UI Automation element holds now (Value pattern), or None."""
+    if el is None:
+        return None
+    try:
+        from pywinauto.uia_defines import get_elem_interface
+
+        return str(get_elem_interface(el, "Value").CurrentValue or "")
+    except Exception:
+        return None
+
+
+def rect_of(el) -> tuple[int, int, int, int] | None:
+    try:
+        r = el.CurrentBoundingRectangle
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
     except Exception:
         return None
 

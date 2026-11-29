@@ -111,12 +111,80 @@ _ALIASES = {
 
 _start_apps_cache: list[dict] | None = None
 
+# What the model tends to pass (the .exe name) -> what the Start menu calls it.
+_EXE_NAMES = {"winword": "word", "excel": "excel", "powerpnt": "powerpoint", "msaccess": "access", "onenote": "onenote",
+              "outlook": "outlook", "ms word": "word", "microsoft word": "word", "microsoft excel": "excel",
+              "ms excel": "excel", "microsoft powerpoint": "powerpoint", "word sheet": "word", "excel sheet": "excel"}
+_OFFICE_WEB = {"word": "https://word.new", "excel": "https://excel.new", "powerpoint": "https://powerpoint.new"}
+_OFFICE_EXE = {"word": "WINWORD.EXE", "excel": "EXCEL.EXE", "powerpoint": "POWERPNT.EXE", "outlook": "OUTLOOK.EXE"}
+
+
+def _onedrive_desktops() -> list[Path]:
+    out = []
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        if os.environ.get(var):
+            out.append(Path(os.environ[var]) / "Desktop")
+    out += list(Path.home().glob("OneDrive*/Desktop"))
+    return out
+
+
+def _app_path(exe: str) -> str | None:
+    """The registry's App Paths entry (how Run / Start-Process find winword.exe), then Office's own folders."""
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}") as k:
+                    path = (winreg.QueryValue(k, None) or "").strip('"')
+                    if path and Path(path).exists():
+                        return path
+            except OSError:
+                continue
+    except Exception:
+        pass
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if not base:
+            continue
+        for sub in ("Microsoft Office/root/Office16", "Microsoft Office/Office16", "Microsoft Office/root/Office15"):
+            p = Path(base) / sub / exe
+            if p.exists():
+                return str(p)
+    return None
+
 
 def _start_menu_shortcuts() -> dict[str, Path]:
+    """Start-menu and desktop shortcuts by name, cached for 10 minutes (the scan took a second or more each call)."""
+    from ..worldstate import cached
+
+    return cached("start_menu_shortcuts", 600, _scan_shortcuts)
+
+
+def app_known(name: str) -> bool:
+    """Is this an app we can launch (an alias, an Office app, a Start-menu shortcut or a Store app)? Fast path only."""
+    key = _EXE_NAMES.get(name.lower().strip(), name.lower().strip())
+    if not IS_WINDOWS:
+        return key in _ALIASES and key not in _OFFICE_EXE
+    if key in _OFFICE_EXE:  # an alias isn't proof Office is installed
+        if _app_path(_OFFICE_EXE[key]):
+            return True
+    elif key in _ALIASES:
+        return True
+    if _best_match(key, list(_start_menu_shortcuts())) or shutil.which(key):
+        return True
+    from ..worldstate import cached
+
+    apps = cached("start_apps_names", 600, lambda: [a.get("Name", "").lower() for a in _start_apps() if a.get("Name")])
+    return bool(_best_match(key, apps))
+
+
+def _scan_shortcuts() -> dict[str, Path]:
     roots = [
         Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft/Windows/Start Menu/Programs",
         Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
         Path.home() / "Desktop",
+        *_onedrive_desktops(),  # "Not a folder: C:\\Users\\USER\\Desktop" on the PC: the desktop lives in OneDrive
+        Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop",
     ]
     found: dict[str, Path] = {}
     for root in roots:
@@ -170,7 +238,13 @@ def _best_match(query: str, names: list[str]) -> str | None:
 def open_app(name: str) -> str:
     if not IS_WINDOWS:
         return "open_app currently supports Windows only."
-    key = name.lower().strip()
+    key = name.lower().strip().removesuffix(".exe")
+    key = _EXE_NAMES.get(key, key)
+    if key in _OFFICE_EXE:
+        exe = _app_path(_OFFICE_EXE[key])
+        if exe:
+            subprocess.Popen([exe])
+            return f"Launched {key.title()}."
     target = _ALIASES.get(key)
     if target:
         try:
@@ -202,6 +276,10 @@ def open_app(name: str) -> str:
     if exe:
         subprocess.Popen([exe])
         return f"Launched {exe}."
+    if key in _OFFICE_WEB:
+        return ToolResult(
+            f"{key.title()} isn't installed on this PC (not in the Start menu, App Paths or the Office folder). For a "
+            f"new {key.title()} file, open_url('{_OFFICE_WEB[key]}') opens it online in the user's Chrome.", ok=False)
     return (
         f"Couldn't find an app called '{name}'. It may not be installed. You can try the Start menu "
         f"via the screen tools (press_keys ['win'], type_text the name, press Enter)."

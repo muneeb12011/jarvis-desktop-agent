@@ -445,7 +445,15 @@ def set_status(lead_id: int, status: str, note: str = "") -> bool:
             "UPDATE leads SET status=?, notes=CASE WHEN ?='' THEN notes ELSE ? END WHERE id=?",
             (status, note, note, lead_id),
         )
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+    if changed:
+        try:  # a reply ("won") counts for the CV / portfolio that was sent to this lead (appkit learns from it)
+            from . import appkit
+
+            appkit.on_lead_status(lead_id, status)
+        except Exception:
+            __import__("logging").getLogger(__name__).debug("appkit outcome not recorded", exc_info=True)
+    return changed
 
 
 def add_manual(

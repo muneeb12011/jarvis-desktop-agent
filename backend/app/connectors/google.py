@@ -26,11 +26,13 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
 
+from .. import mailsense
 from .base import Action, Connector, Field
 from .http import Api, ApiError
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
@@ -65,6 +67,12 @@ def _strip_html(text: str) -> str:
     text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", text)
     text = re.sub(r"<[^>]+>", " ", text)
     return re.sub(r"[ \t]+", " ", html.unescape(text)).strip()
+
+
+def _link_lines(found: list, indent: str = "") -> str:
+    return "\n".join(
+        f"{indent}  [{x.kind}] {x.label[:70]}: {x.url[:200]}" + (f"  (CAREFUL: {x.warning})" if x.warning else "") for x in found
+    )
 
 
 def _local_tz():
@@ -211,6 +219,13 @@ class Google(Connector):
         Field("client_secret", "OAuth client secret", placeholder="GOCSPX-..."),
     ]
     oauth = True
+    scopes = [
+        "Read your Gmail",
+        "Write Gmail drafts, and send mail only after you approve it",
+        "Read your calendar and add events",
+        "Read and edit Google Sheets",
+        "See Drive file names (not their contents)",
+    ]
     keywords = (
         r"\b(e-?mails?|inbox|gmail|mail|unread|reply to|calendar|agenda|meetings?|schedule|book (a|an)|invite|"
         r"free (time|slot)|availability|sheets?|spreadsheet|google)\b"
@@ -268,6 +283,19 @@ class Google(Connector):
         with self._tok_lock:
             self._token = ("", 0.0)
 
+    def revoke(self, creds: dict) -> bool:
+        """Google lets an app cancel its own refresh token (RFC 7009). Revoking it also ends the access tokens."""
+        token = creds.get("refresh_token", "")
+        if not token:
+            return False
+        Api("Google").request("POST", REVOKE_URL, data={"token": token}, auth=False)
+        return True
+
+    def sources(self) -> list:
+        from . import comms_watch
+
+        return comms_watch.google_sources(self)
+
     def check(self, creds: dict) -> str:
         prof = self.api.get(f"{GMAIL}/profile")
         return prof.get("emailAddress", "your Google account")
@@ -319,10 +347,174 @@ class Google(Connector):
         m = self.api.get(f"{GMAIL}/messages/{message_id}", params={"format": "full"})
         h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
         body = self._body(m.get("payload", {})).strip()
-        return (
+        out = (
             f"From: {h.get('from', '')}\nTo: {h.get('to', '')}\nDate: {h.get('date', '')}\n"
             f"Subject: {h.get('subject', '')}\nThread: {m.get('threadId', '')}\n\n{body[:8000]}"
         )
+        found = self._links(m.get("payload", {}))
+        if found:
+            out += "\n\nLinks in this email (open one with open_url only if the user wants it):\n" + _link_lines(found)
+        return out
+
+    @staticmethod
+    def _parts(payload: dict) -> tuple[str, str]:
+        """(plain text, raw html) of a message, for links."""
+        plain, htm = [], []
+
+        def walk(p: dict) -> None:
+            mime = p.get("mimeType", "")
+            data = (p.get("body") or {}).get("data")
+            if data and mime in ("text/plain", "text/html"):
+                text = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+                (plain if mime == "text/plain" else htm).append(text)
+            for part in p.get("parts", []) or []:
+                walk(part)
+
+        walk(payload)
+        return "\n".join(plain), "\n".join(htm)
+
+    def _links(self, payload: dict) -> list:
+        plain, htm = self._parts(payload)
+        return mailsense.links(htm, plain if not htm else "")
+
+    # ------------------------------------------------------------ email sense (mailsense.py, EMAIL.md)
+
+    def _meta(self, mid: str) -> mailsense.Mail:
+        m = self.api.get(
+            f"{GMAIL}/messages/{mid}",
+            params=[("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject"),
+                    ("metadataHeaders", "Date"), ("metadataHeaders", "List-Unsubscribe")],
+        )
+        h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
+        return mailsense.Mail(
+            id=mid, sender=h.get("from", ""), subject=h.get("subject", "(no subject)"), snippet=m.get("snippet", ""),
+            date=h.get("date", ""), labels=list(m.get("labelIds", [])), unsubscribe=bool(h.get("list-unsubscribe")),
+        )
+
+    def _ids(self, query: str, n: int) -> list[str]:
+        res = self.api.get(f"{GMAIL}/messages", params={"q": query, "maxResults": max(1, min(50, n))})
+        return [m["id"] for m in res.get("messages", [])]
+
+    def _people_i_write_to(self) -> set[str]:
+        """Addresses the user wrote to lately (cached 6 h): mail from them counts as from someone who matters."""
+        cached = getattr(self, "_mine_cache", None)
+        if cached and time.time() - cached[1] < 6 * 3600:
+            return cached[0]
+        mine: set[str] = set()
+        try:
+            for mid in self._ids("in:sent newer_than:90d", 25):
+                m = self.api.get(f"{GMAIL}/messages/{mid}", params=[("format", "metadata"), ("metadataHeaders", "To")])
+                for x in m.get("payload", {}).get("headers", []):
+                    if x["name"].lower() == "to":
+                        mine |= {a.lower() for a in re.findall(r"[^@\s,;<>\"]+@[^@\s,;<>\"]+\.[A-Za-z]{2,}", x["value"])}
+        except ApiError:
+            pass
+        self._mine_cache = (mine, time.time())
+        return mine
+
+    def gmail_day(self, day: str = "today", important_only: bool = True, max_results: int = 12) -> str:
+        w = mailsense.window(day)
+        n = max(1, min(25, int(max_results or 12)))
+        mine = self._people_i_write_to()
+        mails = [mailsense.rate(self._meta(i), mine) for i in self._ids(w.gmail_query(), 40)]
+        if w.future:
+            mails = [m for m in mails if mailsense.mentions_day(f"{m.subject} {m.snippet}", w.start)]
+        if not mails:
+            what = f"about {w.label}" if w.future else f"for {w.label}"
+            return f"No emails {what}."
+        keep, rest = mailsense.important(mails)
+        shown = (keep if important_only else keep + rest)[:n]
+        head = (f"Emails that mention {w.label} (from the last 7 days)" if w.future else f"Emails for {w.label}")
+        if not shown:
+            return f"{head}: {len(mails)} email(s), none look important (newsletters, promotions, automatic mail)."
+        lines = [
+            f"- id {m.id}{' (unread)' if 'UNREAD' in m.labels else ''} | {m.score}/100 | from {m.sender} | {m.subject}\n"
+            f"  why: {'; '.join(m.why) or 'ordinary'} | {m.snippet[:150]}"
+            for m in shown
+        ]
+        skipped = len(mails) - len(shown)
+        tail = f"\n({skipped} less important email(s) not shown: newsletters, promotions, automatic mail.)" if skipped else ""
+        return f"{head}, most important first:\n" + "\n".join(lines) + tail + (
+            "\nRead one in full with gmail_read(id); it lists its apply / job / client links.")
+
+    _WANT = {
+        "jobs": "(job OR jobs OR hiring OR role OR position OR apply OR application OR interview OR opportunity OR vacancy OR recruiter)",
+        "clients": "(project OR proposal OR freelance OR quote OR quotation OR contract OR budget OR brief OR upwork OR fiverr "
+                   "OR \"looking for\" OR inquiry OR enquiry)",
+    }
+
+    def email_opportunities(self, days: int = 7, want: str = "both", save_as_leads: bool = False, max_results: int = 8) -> str:
+        d = max(1, min(60, int(days or 7)))
+        w = (want or "both").lower()
+        terms = self._WANT["jobs"] if w.startswith("job") else self._WANT["clients"] if w.startswith("client") else (
+            f"({self._WANT['jobs']} OR {self._WANT['clients']})")
+        mails = [mailsense.rate(self._meta(i), self._people_i_write_to()) for i in self._ids(f"newer_than:{d}d in:inbox {terms}", 30)]
+        good = [m for m in mails if set(m.kinds) & {"job", "client", "interview"} and m.score >= 35]
+        good.sort(key=lambda m: -m.score)
+        good = good[: max(1, min(15, int(max_results or 8)))]
+        if not good:
+            return f"No job or client emails in the last {d} days."
+        blocks, saved = [], 0
+        for m in good:
+            full = self.api.get(f"{GMAIL}/messages/{m.id}", params={"format": "full"})
+            found = self._links(full.get("payload", {}))
+            kind = "interview" if "interview" in m.kinds else "client" if "client" in m.kinds else "job"
+            blocks.append(
+                f"- [{kind}] id {m.id} | {m.score}/100 | from {m.sender} | {m.subject}\n  {m.snippet[:160]}\n"
+                + (_link_lines(found, indent="  ") if found else "  (no apply/job/client link in it)")
+            )
+            if save_as_leads:
+                try:
+                    from .. import leads
+
+                    url = next((x.url for x in found if x.kind in ("apply", "job", "client") and not x.warning), "") or (
+                        f"https://mail.google.com/mail/u/0/#all/{m.id}")
+                    leads.add_manual(m.subject, mailsense.sender_name(m.sender), url, m.snippet, source="email")
+                    saved += 1
+                except Exception:
+                    pass
+        note = f"\nSaved {saved} as leads." if save_as_leads else ""
+        return (f"{len(good)} job/client email(s) from the last {d} days, best first:\n" + "\n".join(blocks) + note +
+                "\nOpen an apply link with open_url when the user picks one. Never fill in or submit an application "
+                "without the user's go-ahead.")
+
+    def email_find_address(self, name: str) -> str:
+        who = " ".join((name or "").split())
+        if not who:
+            return "Say whose address to look for."
+        q = f'from:"{who}" OR to:"{who}" OR cc:"{who}"'
+        found: dict[str, int] = {}
+        for mid in self._ids(q, 15):
+            m = self.api.get(f"{GMAIL}/messages/{mid}",
+                             params=[("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "To"), ("metadataHeaders", "Cc")])
+            for x in m.get("payload", {}).get("headers", []):
+                for part in re.split(r",(?![^<]*>)", x.get("value", "")):
+                    addr, label = mailsense.sender_email(part), mailsense.sender_name(part)
+                    if "@" in addr and (mailsense.recipients.same_person(label, who) or who.lower().replace(" ", "") in addr):
+                        found[addr] = found.get(addr, 0) + 1
+        if not found:
+            return (f"No address for {who} in your Gmail. Ask the user for it; never guess an address "
+                    "(firstname@company.com guesses bounce or reach the wrong person).")
+        best = sorted(found.items(), key=lambda kv: -kv[1])
+        return f"Addresses for {who} found in your Gmail: " + ", ".join(f"{a} (in {c} email(s))" for a, c in best)
+
+    def gmail_send_each(self, emails: list) -> str:
+        notes = mailsense.check_batch(emails, mailsense.recipients.STATE.goal)
+        if notes:
+            return "Not sent, checked in code: " + "; ".join(notes[:8])
+        out = []
+        for n, it in enumerate(emails, 1):
+            try:
+                if n > 1:
+                    time.sleep(0.8)  # a burst of identical-looking sends is what spam filters watch for
+                res = self.gmail_send(it["to"], it.get("subject", ""), it["body"], it.get("cc", ""))
+                mailsense.remember(it["to"], it.get("name", ""), it.get("subject", ""), it["body"])
+                if it.get("name"):
+                    mailsense.recipients.remember(it["name"], it["body"], site="email")
+                out.append(f"{n}. {it.get('name') or it['to']}: {res}")
+            except Exception as e:  # one failure doesn't stop the rest, and is said plainly
+                out.append(f"{n}. {it.get('name') or it['to']}: NOT sent ({e})")
+        return "\n".join(out)
 
     def _mime(self, to: str, subject: str, body: str, cc: str = "", reply_to_id: str = "") -> dict:
         msg = EmailMessage()
@@ -621,6 +813,52 @@ class Google(Connector):
                 ["to", "body"],
                 approval="always",
                 preview=mail_preview("Send"),
+            ),
+            Action(
+                "gmail_day",
+                "The user's important emails for a day: 'today', 'yesterday', a weekday, 'this week', or YYYY-MM-DD. "
+                "'tomorrow' (or any day ahead) = recent emails about that day (meetings, interviews, deadlines). Ranked "
+                "in code (important/starred, a real person, jobs, clients, interviews, money, deadlines); newsletters "
+                "and promotions are left out unless important_only=false. Use for 'open/read/check today's emails'.",
+                self.gmail_day,
+                {"day": {**S, "description": "today, yesterday, tomorrow, monday, this week, 2026-12-01"},
+                 "important_only": {"type": "boolean"}, "max_results": {"type": "integer"}},
+                external=True,
+            ),
+            Action(
+                "email_opportunities",
+                "Job and client emails from the last `days` days with the apply / job post / client brief links "
+                "inside them (sorted, tracking and unsubscribe links removed, odd links flagged). want = jobs, "
+                "clients or both. save_as_leads=true adds them to the saved leads.",
+                self.email_opportunities,
+                {"days": {"type": "integer"}, "want": S, "save_as_leads": {"type": "boolean"},
+                 "max_results": {"type": "integer"}},
+                external=True,
+            ),
+            Action(
+                "email_find_address",
+                "Find a person's email address in the user's Gmail (people they emailed or got mail from). Never guess "
+                "an address; if it isn't found, ask the user.",
+                self.email_find_address,
+                {"name": S},
+                ["name"],
+                external=True,
+            ),
+            Action(
+                "gmail_send_each",
+                "Send several personal emails at once (founders, recruiters, seniors, clients), one written for EACH "
+                "person: emails = [{to, name, subject, body}]. Each body greets that person by name, says something "
+                "specific about them or their company, one line on what the user offers, and ends with one question. "
+                "Checked in code (right name, no filler, no repeats, nobody emailed twice); one approval card shows "
+                f"all of them. At most {mailsense.MAX_EACH} per call. Only when the user asked to send.",
+                self.gmail_send_each,
+                {"emails": {"type": "array", "items": {"type": "object", "properties": {
+                    "to": S, "name": S, "subject": S, "body": S, "cc": S}, "required": ["to", "name", "subject", "body"]}}},
+                ["emails"],
+                approval="always",
+                preview=lambda a: f"Send these {len(a.get('emails') or [])} emails?\n\n" + "\n\n".join(
+                    f"{n}. To: {e.get('name', '')} <{e.get('to', '')}>\nSubject: {e.get('subject', '')}\n{str(e.get('body', ''))[:500]}"
+                    for n, e in enumerate(a.get("emails") or [], 1) if isinstance(e, dict)),
             ),
             Action(
                 "calendar_agenda",

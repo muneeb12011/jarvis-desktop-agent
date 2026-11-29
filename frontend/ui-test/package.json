@@ -3,7 +3,7 @@
   "private": true,
   "description": "Runs the real HUD (frontend/dist) in a simulated browser and clicks through it. Dev only: not shipped in the installer.",
   "scripts": {
-    "test": "node ui.test.js && node setup.test.js && node connections.test.js && node team.test.js && node phone.test.js && node skills.test.js && node places.test.js && node security.test.js && node phoneapp.test.js && node proof.test.js && node trace.test.js && node clicks.test.js",
+    "test": "node ui.test.js && node setup.test.js && node connections.test.js && node team.test.js && node phone.test.js && node skills.test.js && node places.test.js && node security.test.js && node phoneapp.test.js && node proof.test.js && node trace.test.js && node clicks.test.js && node intel.test.js && node learning.test.js && node feeds.test.js && node direction.test.js",
     "fps": "node fps.js"
   },
   "devDependencies": {

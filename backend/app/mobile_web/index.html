@@ -40,7 +40,7 @@
   <main id="mainView" hidden>
     <header class="top">
       <div class="who">
-        <span class="orb" id="orb" aria-hidden="true"></span>
+        <span class="orb" id="orb" aria-hidden="true"><i class="orbRing"></i></span>
         <div>
           <div class="name" id="asstName">Zuvo</div>
           <div class="status" id="statusLine">Connecting…</div>
@@ -75,6 +75,27 @@
     </section>
 
     <section class="tab" id="tab-tasks" data-tab="tasks" hidden>
+      <div class="card" id="intelCard">
+        <div class="itemHead"><h3>Alerts</h3><button class="ghost small" id="intelReload" type="button">Refresh</button></div>
+        <p class="hint" id="intelSummary">What Zuvo is watching on your PC: GitHub, Gmail, Calendar, Slack, Discord, feeds and pages.</p>
+        <div class="row intelBar">
+          <select id="intelLevel" aria-label="Alert me about">
+            <option value="1">Normal and up</option><option value="2">High and up</option><option value="3">Only urgent</option>
+          </select>
+          <button class="ghost small" id="intelSnooze" type="button">Snooze 1 h</button>
+        </div>
+        <ul class="list" id="intelSugg"></ul>
+        <ul class="list" id="intelEvents"><li class="empty">Open this tab while connected to load alerts.</li></ul>
+        <details class="intelMore"><summary>Sources</summary><ul class="list" id="intelSources"></ul></details>
+        <details class="intelMore"><summary>Rules</summary>
+          <ul class="list" id="intelRules"></ul>
+          <div class="row intelRuleAdd">
+            <input id="intelRuleSource" maxlength="120" placeholder="Source, e.g. slack:* or github:*" />
+            <select id="intelRuleAction"><option value="mute">Mute</option><option value="alert">Always alert</option></select>
+            <button class="ghost small" id="intelRuleBtn" type="button">Add</button>
+          </div>
+        </details>
+      </div>
       <div class="card">
         <h3>Hand off a big task</h3>
         <p class="hint">A team of agents splits it up and works on it at the same time on your PC.</p>
@@ -189,6 +210,14 @@
           <p class="hint" id="installHint"></p>
           <button class="btn" id="installBtn" type="button" hidden>Install</button>
         </div>
+        <div class="card" id="trustCard" hidden>
+          <h3>Make this link fully trusted</h3>
+          <p class="hint">Your phone already talks to your PC over encrypted HTTPS with Zuvo's own certificate. Install that certificate once and the browser stops warning, and notifications and installing the app work too.</p>
+          <a class="btn wide" id="trustDownload" href="/zuvo-ca.crt" download="zuvo-ca.crt">Download Zuvo's certificate</a>
+          <details class="intelMore"><summary>Android</summary><p class="hint">After the download: Settings &gt; Security (or "Security &amp; privacy") &gt; More &gt; Encryption &amp; credentials &gt; Install a certificate &gt; CA certificate, then pick zuvo-ca.crt. Check that its SHA-256 fingerprint matches the one in Zuvo &gt; Settings &gt; Phone on your PC.</p></details>
+          <details class="intelMore"><summary>iPhone</summary><p class="hint">Open this page in Safari and tap Download, then Allow. Go to Settings &gt; Profile Downloaded &gt; Install. Then Settings &gt; General &gt; About &gt; Certificate Trust Settings and switch on "Zuvo phone link".</p></details>
+          <p class="hint">The certificate can only vouch for addresses on your own network, so it can't be misused for other websites.</p>
+        </div>
         <div class="card">
           <h3>This phone</h3>
           <label class="field"><span>Name</span><input id="devName" maxlength="40" /></label>
@@ -202,10 +231,11 @@
     </section>
 
     <nav class="tabs" id="tabs">
-      <button type="button" data-tab="chat" class="on"><span class="ti">💬</span>Chat</button>
-      <button type="button" data-tab="tasks"><span class="ti">⚡</span>Tasks<span class="badge" id="taskBadge" hidden></span></button>
-      <button type="button" data-tab="screen"><span class="ti">🖥</span>Screen</button>
-      <button type="button" data-tab="more"><span class="ti">☰</span>More</button>
+      <span class="tabInd" aria-hidden="true"></span>
+      <button type="button" data-tab="chat" class="on"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.2 3.6c-.5.4-1.3.1-1.3-.6V16A2.5 2.5 0 0 1 4 13.5z"/><path d="M8.5 9.5h7M8.5 12.5h4"/></svg>Chat</button>
+      <button type="button" data-tab="tasks"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2.8 5.6 13.1c-.3.5 0 1.1.6 1.1H11l-1 7 7.4-10.3c.3-.5 0-1.1-.6-1.1H12z"/></svg>Tasks<span class="badge" id="taskBadge" hidden></span></button>
+      <button type="button" data-tab="screen"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2.5"/><path d="M9 20.5h6M12 16.5v4"/></svg>Screen</button>
+      <button type="button" data-tab="more"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg>More</button>
     </nav>
   </main>
 

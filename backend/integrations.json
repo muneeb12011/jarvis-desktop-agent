@@ -3,8 +3,8 @@
 
   "mcp_servers": {
     "browser": {
-      "enabled": true,
-      "_about": "Playwright: lets Jarvis drive web pages by their structure instead of pixels (fill forms, click links, read pages). Uses your installed Chrome.",
+      "enabled": false,
+      "_about": "Playwright: drives web pages in a SEPARATE automation browser that is not signed in. Off since 2026-11-28 because you asked for your own open Chrome only. Its tools stay blocked while the Chrome-only preference is on (JARVIS_BROWSER=any turns that off).",
       "command": "npx",
       "args": ["-y", "@playwright/mcp@latest", "--browser", "chrome"],
       "timeout": 120,

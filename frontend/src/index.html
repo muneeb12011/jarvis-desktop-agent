@@ -184,6 +184,7 @@
         <label class="switch"><input type="checkbox" id="obActivity" checked /><span>Keep a private timeline of the apps I use, so I can answer “what was I doing at 3?”</span></label>
         <label class="switch"><input type="checkbox" id="obHeadsup" /><span>Point out errors in my terminal and editor, finished downloads and frozen apps</span></label>
         <label class="switch"><input type="checkbox" id="obStartup" checked /><span>Start with Windows</span></label>
+        <label class="switch"><input type="checkbox" id="obDirection" checked /><span>Help me find my direction: a few questions, then paths that fit me, a roadmap and lessons (great for students or if you're unsure what to aim for)</span></label>
         <p class="hint">Everything stays on this PC. Change any of it later in Settings.</p>
         <dl class="obKeys">
           <dt>Ctrl+Alt+J</dt><dd>talk to me (or just say “Zuvo”)</dd>
@@ -260,6 +261,18 @@
         <p class="hint">Your standing instructions and corrections, kept so you don't repeat yourself. Remove any you disagree with.</p>
         <ul id="lessonList" class="lessons"></ul>
         <p id="lessonEmpty" class="hint">Nothing yet. Try saying: “From now on put my screenshots in D:\Shots.”</p>
+      </div>
+
+      <div class="group" id="learnGroup">
+        <h3>Rules and learning</h3>
+        <p class="hint">Instructions you gave that Zuvo enforces in code, and what it learned from failures (kept only while it helps). All on this PC.</p>
+        <label class="row"><input type="checkbox" id="learnToggle" checked> Learn from my use</label>
+        <h4>Active rules</h4>
+        <ul id="learnRules" class="lessons"></ul>
+        <h4>Learned from failures</h4>
+        <ul id="learnPitfalls" class="lessons"></ul>
+        <p id="learnStats" class="hint"></p>
+        <div class="row"><button type="button" id="learnResetSession">Clear this session's rules</button><button type="button" id="learnForgetAll">Forget failures</button></div>
       </div>
 
       <div class="group" id="memoryGroup">
@@ -427,21 +440,26 @@
   <script src="brains.js"></script>
   <script src="autonomy-ui.js"></script>
   <script src="lessons-ui.js"></script>
+  <script src="learning-ui.js"></script>
   <script src="memory-ui.js"></script>
   <script src="skills-ui.js"></script>
   <script src="connections-ui.js"></script>
   <script src="phone-ui.js"></script>
   <script src="places-ui.js"></script>
   <script src="security-ui.js"></script>
+  <script src="intel-ui.js"></script>
   <script src="clicks-ui.js"></script>
   <script src="profile-ui.js"></script>
   <script src="attach-ui.js"></script>
   <script src="stage.js"></script>
+  <script src="echo-guard.js"></script>
   <script src="talk-avatar.js"></script>
   <script src="talk-ui.js"></script>
   <script src="team-ui.js"></script>
   <script src="proof-ui.js"></script>
   <script src="trace-ui.js"></script>
+  <script src="feeds-ui.js"></script>
+  <script src="direction-ui.js"></script>
   <script src="dictate-ui.js"></script>
   <script src="renderer.js"></script>
 </body>

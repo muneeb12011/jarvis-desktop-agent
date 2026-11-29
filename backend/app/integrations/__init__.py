@@ -277,6 +277,15 @@ def load() -> list[dict]:
         sys.path.insert(0, str(config.BACKEND_DIR))
 
     _seed_data_dir()
+    try:  # installable connections: one file each in <data folder>/connectors/
+        from .. import connectors
+
+        for item in connectors.reload_plugins():
+            if not item.get("ok"):
+                status.append({"name": item["file"], "kind": "connection plugin", "status": "error",
+                               "tools": 0, "error": item.get("message", "")})
+    except Exception:
+        logger.exception("Connection plugins failed to load")
     PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
     for path in sorted(PLUGINS_DIR.glob("*.py")):
         if path.name.startswith("_"):

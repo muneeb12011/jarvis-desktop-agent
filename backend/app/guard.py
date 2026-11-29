@@ -51,6 +51,11 @@ UNTRUSTED_TOOLS = frozenset(
         "job_result",
         "screen_recall_search",
         "screen_recall_at",
+        "recent_intel_events",
+        "knowledge_search",
+        "direction_lessons",
+        "research_result",
+        "daily_briefing",
     }
 )
 
@@ -70,6 +75,8 @@ HIGH_IMPACT = frozenset(
         "open_path",
         "jarvis_settings",
         "create_routine",
+        "watch_feed",
+        "watch_page",
         "approve_comments",
         # finish_comment / post_approved_comment are left out on purpose (the user's choice, 2026-11-26): the batch
         # approval above already showed every comment's exact text, so posting them doesn't ask again per comment.

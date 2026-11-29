@@ -108,6 +108,16 @@ def daily_briefing() -> str:
         out.append("Headlines: " + " | ".join(i["title"] for i in news_items(limit=4)))
     except Exception:
         pass
+    try:  # what changed in the user's own sources (knowledge store), with where it came from
+        from .. import briefing
+
+        b = briefing.build(weather=False)
+        for sec in b["sections"]:
+            if sec["title"] in ("Today", "Weather"):
+                continue
+            out.append(sec["title"] + ": " + " | ".join(sec["lines"]))
+    except Exception:
+        pass
     return "\n".join(out)
 
 

@@ -243,3 +243,53 @@ def test_hello_sends_the_wake_word_spellings():
     main = MAIN.read_text(encoding="utf-8")
     assert '"wake_aliases": _safe(wakeword.aliases' in main
     assert "zoovo" in wakeword.aliases()
+
+
+def test_scope_card_kind_reaches_the_hud_and_phone():
+    """Scope lock (SCOPE-LOCK.md): the widening card is an ordinary confirm_request with kind "scope"."""
+    src = Path(schemas.__file__).with_name("agent.py").read_text(encoding="utf-8")
+    assert '**({"kind": kind} if kind else {})' in src and 'kind="scope"' in src
+    ev = {"type": "confirm_request", "id": "x", "name": "open_app", "args": {"name": "msedge"}, "reason": "r", "kind": "scope"}
+    import json
+
+    out = mobile.outbound(json.dumps(ev), None)
+    assert out is not None and json.loads(out)["kind"] == "scope"
+
+
+@needs_frontend
+def test_hud_shows_scope_cards():
+    src = (HUD_SRC / "renderer.ts").read_text(encoding="utf-8")
+    assert "openConfirm(m.id, m.reason, m.timeout ?? 60, m.kind)" in src and 'kind === "scope"' in src
+
+
+def test_scope_lock_cannot_be_switched_off_from_the_hud_or_phone(monkeypatch):
+    """JARVIS_SCOPE_LOCK is .env only: no settings message can weaken it."""
+    from app import capabilities, memory
+
+    monkeypatch.setattr(memory, "kv_get", lambda k, d=None: d)
+    monkeypatch.setattr(memory, "kv_set", lambda k, v: None)
+    for key in ("scope_lock", "SCOPE_LOCK", "JARVIS_SCOPE_LOCK"):
+        settings.update({key: "off"})
+    assert capabilities.lock_on()
+    assert not any("scope_lock" in str(a).lower() for a in ALLOWED)
+    assert "JARVIS_SCOPE_LOCK=on" in (Path(schemas.__file__).parents[1] / ".env.example").read_text(encoding="utf-8")
+
+
+@needs_frontend
+def test_replay_and_resilience_buttons_call_real_endpoints():
+    trace = (HUD_SRC / "trace-ui.ts").read_text(encoding="utf-8")
+    proof = (HUD_SRC / "proof-ui.ts").read_text(encoding="utf-8")
+    main = MAIN.read_text(encoding="utf-8")
+    for act in ("rerun", "promote", "bundle"):
+        assert f'data-act="{act}"' in trace
+    assert '@app.post("/api/replay/{trace_id}/run")' in main and '@app.post("/api/replay/{trace_id}/promote")' in main
+    assert '@app.get("/api/replay/{trace_id}/bundle")' in main and "/api/replay/${id}/bundle" in trace
+    assert '@app.get("/api/resilience")' in main and '@app.post("/api/resilience/run")' in main
+    assert '"/api/resilience/run"' in proof and '"/api/resilience"' in proof
+
+
+def test_new_flags_are_documented_and_env_only():
+    env = (Path(schemas.__file__).parents[1] / ".env.example").read_text(encoding="utf-8")
+    for flag in ("JARVIS_CONTRACTS=on", "JARVIS_REPLAY=on", "JARVIS_REPLAY_DAYS=7", "JARVIS_REPLAY_MB=200"):
+        assert flag in env
+    assert not any(k in str(a).lower() for a in ALLOWED for k in ("contracts", "replay", "chaos"))

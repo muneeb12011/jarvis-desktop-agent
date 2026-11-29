@@ -44,7 +44,7 @@ class ScriptedBrain:
         self.calls += 1
         if self.turns is None:
             text = str(messages[0]).replace("\\\\", "\\")
-            found = re.search(r"(/[^'\" ]*?jarvis-eval-\w+)", text)
+            found = re.search(r"((?:[A-Za-z]:\\|/)[^'\" ]*?jarvis-eval-\w+)", text)  # Windows paths too
             self.turns = list(self.plan(found.group(1) if found else ""))
         return self.turns.pop(0)
 

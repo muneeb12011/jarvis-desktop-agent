@@ -173,6 +173,29 @@ def bring_work_window_forward() -> WindowInfo | None:
     return win
 
 
+_BROWSERS = ("chrome.exe",)
+
+
+def bring_browser_forward() -> WindowInfo | None:
+    """The browser window to read a web page from: the one in front if it is Chrome, otherwise the topmost
+    Chrome window (restored and focused). None when Chrome isn't open. Used by tools that read a page as
+    text, so another app in front (a chat app, an editor) is never mistaken for the page."""
+    if not IS_WINDOWS:
+        return None
+    fg = foreground()
+    if fg and fg.name.lower() in _BROWSERS:
+        return fg
+    for win in top_windows():
+        if win.name.lower() in _BROWSERS:
+            try:
+                focus(win.hwnd)
+                time.sleep(0.3)
+                return window_info(win.hwnd)
+            except Exception:
+                return win
+    return None
+
+
 def idle_seconds() -> float:
     if not IS_WINDOWS:
         return 0.0
@@ -228,3 +251,42 @@ def window_at(x: int, y: int) -> WindowInfo | None:
         return None
     root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
     return window_info(root or hwnd)
+
+
+def work_area_at(x: int, y: int) -> tuple[int, int, int, int] | None:
+    """The work area (screen minus the taskbar) of the monitor under a point."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        mon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)  # MONITOR_DEFAULTTONEAREST
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return None
+        r = info.rcWork
+        return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        return None
+
+
+def move_window(hwnd: int, left: int, top: int) -> bool:
+    """Move a window without resizing, activating it or changing its z-order (the HUD stepping aside)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(user32.SetWindowPos(hwnd, 0, int(left), int(top), 0, 0, 0x0001 | 0x0004 | 0x0010))
+
+
+def minimize_quietly(hwnd: int) -> bool:
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(user32.ShowWindow(hwnd, 7))  # SW_SHOWMINNOACTIVE
+
+
+def unminimize_quietly(hwnd: int) -> None:
+    if IS_WINDOWS and hwnd and user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE

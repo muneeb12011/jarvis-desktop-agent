@@ -70,6 +70,7 @@ def test_saving_a_key_from_settings_goes_to_the_vault(vault):
     assert keystore.names() == []
 
 
+@pytest.mark.skipif(__import__("os").name == "nt", reason="on Windows the vault (DPAPI) is real")
 def test_off_windows_nothing_is_moved(tmp_path):
     env = tmp_path / ".env"
     env.write_text("GEMINI_API_KEY=abc12345678\n", encoding="utf-8")

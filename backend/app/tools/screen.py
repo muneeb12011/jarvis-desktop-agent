@@ -9,15 +9,73 @@ always sees the result of what it just did without an extra round trip.
 
 from __future__ import annotations
 
+import os
+import re
 import time
 from typing import Any
 
 from PIL import ImageDraw, ImageFont
 
-from .. import actuator, capture, grounding, pixel_eyes, uia, winapi
+from .. import actuator, aim, capture, grounding, pixel_eyes, uia, winapi
 from . import ToolResult, tool
 
-STATE: dict[str, Any] = {"frame": None, "elements": [], "deferred": False}
+STATE: dict[str, Any] = {"frame": None, "elements": [], "deferred": False, "goal": "", "clicks": []}
+
+# ------------------------------------------------------------------ buttons that undo your work
+#
+# On the PC, stuck on a LinkedIn message box, Zuvo opened a person's "More" menu and clicked "Remove connection".
+# A control whose name removes, deletes, blocks or signs out is only clicked when your own words asked for that
+# (the request, or a message you sent during the task). Otherwise it's refused and the model is told to back out.
+_DESTRUCTIVE = re.compile(
+    r"\b(remove|delete|unfollow|block|report|withdraw|disconnect|unfriend|leave|sign out|log ?out|deactivate|"
+    r"close (your )?account|unsubscribe|uninstall|discard|erase|wipe|reset|mute|archive|trash|clear all|"
+    r"hatao|delete karo|mitao)\b", re.I)
+_ASKED = {
+    "remove": r"remove|hata", "delete": r"delete|mita", "unfollow": r"unfollow", "block": r"block", "report": r"report",
+    "withdraw": r"withdraw", "disconnect": r"disconnect", "unfriend": r"unfriend", "leave": r"leave",
+    "sign out": r"sign ?out|log ?out", "log out": r"sign ?out|log ?out", "logout": r"sign ?out|log ?out",
+    "deactivate": r"deactivate", "unsubscribe": r"unsubscribe", "uninstall": r"uninstall", "discard": r"discard",
+    "erase": r"erase", "wipe": r"wipe", "reset": r"reset", "mute": r"mute", "archive": r"archive", "trash": r"trash",
+    "clear all": r"clear", "hatao": r"remove|hata", "delete karo": r"delete|mita", "mitao": r"delete|mita",
+}
+
+
+def destructive_refusal(name: str, goal: str | None = None) -> str:
+    """Why a control named `name` must not be clicked for this request ('' = fine)."""
+    if os.environ.get("JARVIS_DESTRUCTIVE_GUARD", "on").lower() == "off":
+        return ""
+    m = _DESTRUCTIVE.search(name or "")
+    if not m:
+        return ""
+    word = m.group(1).lower()
+    goal = STATE.get("goal", "") if goal is None else goal
+    pattern = _ASKED.get(word, re.escape(word))
+    if word.startswith("close") and "account" in word:
+        pattern = r"close (my |the )?account"
+    if re.search(pattern, goal or "", re.I):
+        return ""
+    return (f"Not clicked: '{name[:60]}' would {word} something, and you weren't asked to {word} anything. "
+            "Back out instead (Esc, Cancel or the X of the menu or dialog), then carry on with the task.")
+
+
+_PRESSABLE = {"Button", "MenuItem", "Hyperlink", "SplitButton", "CheckBox", "RadioButton", "TabItem", "ListItem",
+              "SeenText"}
+# ListItem: menu entries in web pages often come through as list items ("Remove connection" in LinkedIn's menu).
+
+
+# Clicking the same spot again and again when stuck ("clicked (772,283)" four times on the PC) is refused after two
+# tries: look again and use a numbered control, the keyboard, or say what's blocking you.
+SAME_SPOT_PX = 14
+SAME_SPOT_MAX = 2
+
+
+def repeat_refusal(x: float, y: float) -> str:
+    near = [c for c in STATE.get("clicks", []) if abs(c[0] - x) <= SAME_SPOT_PX and abs(c[1] - y) <= SAME_SPOT_PX]
+    if len(near) >= SAME_SPOT_MAX:
+        return (f"Not clicked: you already clicked near ({int(x)},{int(y)}) {len(near)} times in this task and it didn't "
+                "help. Don't click there again. Take a screenshot and use a numbered control (click_element), try the "
+                "keyboard (Esc to close, Tab to move to a button, Enter to press it), or tell the user what's in the way.")
+    return ""
 
 _COLORS = ["#ff3b6b", "#18e0ff", "#ffd400", "#7cff4f", "#ff8a00", "#c77dff"]
 
@@ -155,8 +213,62 @@ def _point(x, y, kind: str = "click") -> tuple[tuple[int, int], str]:
     return r.send, r.note
 
 
+# Where inside a control to try clicking, as fractions of its visible box: the centre first, then points that
+# still land on it when the centre is covered (a sticky header, a pop-up) or empty (a link wrapped over 2 lines).
+_TRY = ((0.5, 0.5), (0.5, 0.3), (0.5, 0.7), (0.3, 0.5), (0.7, 0.5), (0.2, 0.25), (0.8, 0.75), (0.15, 0.5), (0.85, 0.5))
+
+
+def _same(under, el) -> bool:
+    """Would a click on `under` (the control at a point) reach `el`? It is el itself or something inside it."""
+    if under is None:
+        return False
+    u, e = tuple(under.rect), tuple(el.rect)
+    if u == e:
+        return True
+    inside = u[0] >= e[0] - 2 and u[1] >= e[1] - 2 and u[2] <= e[2] + 2 and u[3] <= e[3] + 2
+    # Some apps answer a hit test with the row or group that holds the control: that still reaches it.
+    around = u[0] <= e[0] + 2 and u[1] <= e[1] + 2 and u[2] >= e[2] - 2 and u[3] >= e[3] - 2
+    return (inside and (u[2] - u[0]) * (u[3] - u[1]) > 0) or (around and under.control_type not in _COVERS)
+
+
+# Hit-test answers that mean something lies on top of the page (a modal, a menu), even when they span the control.
+_COVERS = {"Menu", "ToolTip"}
+
+
+def _visible(rect: tuple, view: tuple | None) -> tuple:
+    """The part of a control inside the window (a post half below the fold is clicked on its visible half)."""
+    if not view:
+        return tuple(rect)
+    l, t, r, b = rect
+    cl, ct, cr, cb = max(l, view[0]), max(t, view[1]), min(r, view[2]), min(b, view[3])
+    return (cl, ct, cr, cb) if cr - cl >= 4 and cb - ct >= 4 else tuple(rect)
+
+
+def hit_point(el, view: tuple | None = None, at=None) -> tuple[int, int, str]:
+    """The point to click on a control: its visible centre when a hit test there finds the control, otherwise the
+    first point in it that does. (x, y, note). Controls read from pixels (SeenText/SeenIcon) and machines where
+    the hit test can't run keep the centre."""
+    at = at or uia.element_at
+    l, t, r, b = _visible(el.rect, view)
+    cx, cy = (l + r) // 2, (t + b) // 2
+    if el.control_type in ("SeenText", "SeenIcon"):
+        return cx, cy, ""
+    first = None
+    for fx, fy in _TRY:
+        x, y = int(l + (r - l) * fx), int(t + (b - t) * fy)
+        under = at(x, y)
+        if under is None and first is None:
+            return cx, cy, ""  # no hit test here (not Windows, or UIA failed): keep the centre
+        first = first or under
+        if _same(under, el):
+            return x, y, "" if (fx, fy) == (0.5, 0.5) else " (its centre was covered, so I clicked a visible part of it)"
+    blocker = getattr(first, "name", "") or getattr(first, "control_type", "") or "something else"
+    raise OffScreen(f"[{el.id}] '{el.name}' is covered by '{blocker[:40]}' right now (a pop-up or a sticky bar). "
+                    "Close or scroll it out of the way, then take a new screenshot.")
+
+
 def _element_point(el, kind: str = "click_element") -> tuple[int, int]:
-    """A numbered control's centre (already desktop pixels), checked like a click."""
+    """A numbered control's point (already desktop pixels), checked like a click."""
     f = STATE.get("frame")
     target = getattr(f, "target", None) if f is not None else None
     x, y = el.center
@@ -170,11 +282,32 @@ def _element_point(el, kind: str = "click_element") -> tuple[int, int]:
                 raise OffScreen(reason)
             x, y = x + r1[0] - r0[0], y + r1[1] - r0[1]
             target = grounding.Target(target.hwnd, target.pid, target.title, r1, target.app)
+    dx, dy = x - el.center[0], y - el.center[1]  # the window moved: shift the control with it
+    moved = uia.Element(getattr(el, "id", 0), getattr(el, "name", ""), getattr(el, "control_type", ""),
+                        (el.rect[0] + dx, el.rect[1] + dy, el.rect[2] + dx, el.rect[3] + dy), getattr(el, "aid", ""))
+    view = tuple(target.rect) if target is not None else None
+    x, y, STATE["hit_note"] = hit_point(moved, view)
     why = grounding.check_point(x, y, target)
     if why:
         grounding.log_refused(kind, (x, y), None, why)
         raise OffScreen(why)
     return grounding.physical_send(x, y, kind)
+
+
+def _snap(physical, frame) -> "aim.Snap":
+    """A near-miss next to a numbered control goes to that control's centre (aim.snap)."""
+    els = STATE.get("elements") or []
+    if not els:
+        return aim.Snap(None)
+    try:
+        per_px = frame.original_size[0] / max(1, frame.scaled_size[0])
+        area = float(frame.original_size[0] * frame.original_size[1])
+        base = getattr(frame, "zoom_of", None)
+        if base is not None:
+            area = float(base.original_size[0] * base.original_size[1])
+        return aim.snap(physical[0], physical[1], els, aim.snap_px() * per_px, area)
+    except Exception:
+        return aim.Snap(None)
 
 
 @tool(
@@ -203,12 +336,15 @@ def click_element(id: int, button: str = "left", double: bool = False) -> ToolRe
     match = next((e for e in STATE["elements"] if e.id == int(id)), None)
     if not match:
         return ToolResult(f"No element [{id}] in the latest screenshot. Take a new screenshot.", ok=False)
+    why = destructive_refusal(match.name) if match.control_type not in ("Edit", "Document", "ComboBox") else ""
+    if why:
+        return ToolResult(why, ok=False)
     try:
         x, y = _element_point(match)
     except OffScreen as e:
         return ToolResult(f"Not clicked: {e}", ok=False)
     actuator.click(x, y, button=button, clicks=2 if double else 1, checked=True)
-    return _observe(f"Clicked [{id}] {match.control_type} '{match.name}'.")
+    return _observe(f"Clicked [{id}] {match.control_type} '{match.name}'.{STATE.pop('hit_note', '')}")
 
 
 @tool(
@@ -227,12 +363,143 @@ def click_element(id: int, button: str = "left", double: bool = False) -> ToolRe
     mutates=True,
 )
 def click(x: int, y: int, button: str = "left", double: bool = False) -> ToolResult:
+    why = repeat_refusal(x, y)
+    if why:
+        return ToolResult(why, ok=False)
+    f = _frame()
     try:
-        (sx, sy), note = _point(x, y)
+        r = grounding.resolve(x, y, f, getattr(f, "target", None), "click")
     except OffScreen as e:
         return ToolResult(f"Not clicked: {e}", ok=False)
+    (sx, sy), note = r.send, r.note
+    snapped = _snap(r.physical, f)
+    if snapped.element is not None:
+        el = snapped.element
+        why = destructive_refusal(el.name) if el.control_type not in ("Edit", "Document", "ComboBox") else ""
+        if why:
+            return ToolResult(why, ok=False)
+        try:
+            sx, sy = _element_point(el, "click_snap")
+        except OffScreen:
+            sx, sy = r.send  # the control can't be reached as it was: click the point itself
+            snapped = aim.Snap(None)
+    note += snapped.note
+    under = uia.element_at(sx, sy)
+    kind = getattr(under, "control_type", "") or ""
+    why = destructive_refusal(getattr(under, "name", "") or "") if kind in _PRESSABLE else ""
+    if why:
+        return ToolResult(why, ok=False)
+    STATE.setdefault("clicks", []).append((float(x), float(y)))
     actuator.click(sx, sy, button=button, clicks=2 if double else 1, checked=True)
     return _observe(f"Clicked at ({x},{y}).{note}")
+
+
+def _find_on_screen(text: str, kind: str = "") -> tuple[list, list, str]:
+    """Controls whose label matches, from the latest screenshot first, then a deeper accessibility walk, then text
+    read from the pixels of the window. (matches, ties, where they came from)."""
+    matches, ties = aim.find_text(text, STATE.get("elements") or [], kind=kind)
+    if ties:
+        return matches, ties, "screenshot"
+    try:
+        deep = uia.interactive_elements(max_elements=500, time_budget=2.5, scan=900)
+    except Exception:
+        deep = []
+    matches, ties = aim.find_text(text, deep, kind=kind)
+    if ties:
+        return matches, ties, "accessibility"
+    if kind and kind.lower() not in ("seentext", "text"):
+        return [], [], ""
+    try:
+        f = capture.grab()
+        fg = winapi.work_window() or winapi.foreground()
+        left, top = f.offset
+        region = fg.rect if fg and not fg.minimized else (left, top, left + f.original_size[0], top + f.original_size[1])
+        boxes = pixel_eyes.targets(f.full, region, f.offset, [])
+        seen = [uia.Element(9000 + i, b.text, "SeenText", b.rect) for i, b in enumerate(boxes) if b.kind == "text"]
+    except Exception:
+        seen = []
+    matches, ties = aim.find_text(text, seen)
+    return matches, ties, "pixels" if ties else ""
+
+
+@tool(
+    "click_text",
+    "Click a control by its visible label, e.g. 'Send', 'Save as', 'Accept all'. Works in any app or website: it "
+    "finds the label in the app's controls or, failing that, reads it from the screen. Use it when you know the "
+    "label but there is no numbered control for it, instead of guessing x,y. If the label appears more than once, "
+    "nth picks which one in reading order (1 = first).",
+    {
+        "text": {"type": "string"},
+        "nth": {"type": "integer", "description": "1-based, among equally good matches in reading order"},
+        "kind": {"type": "string", "description": "optional control type, e.g. Button, Hyperlink, MenuItem, Edit"},
+        "button": {"type": "string", "enum": ["left", "right"]},
+        "double": {"type": "boolean"},
+    },
+    ["text"],
+    category="screen",
+    ui_thread=True,
+    mutates=True,
+)
+def click_text(text: str, nth: int | None = None, kind: str = "", button: str = "left", double: bool = False) -> ToolResult:
+    _front()
+    _, ties, where = _find_on_screen(text, kind)
+    if not ties:
+        return ToolResult(f"Didn't find a control labelled '{text}' on screen. Take a screenshot and check the label, "
+                          "scroll it into view, or use click_element.", ok=False)
+    if nth is not None and not (1 <= int(nth) <= len(ties)):
+        return ToolResult(f"'{text}' matches {len(ties)} control(s); nth must be 1 to {len(ties)}.", ok=False)
+    el = ties[(int(nth) - 1) if nth else 0]
+    why = destructive_refusal(el.name) if el.control_type not in ("Edit", "Document", "ComboBox") else ""
+    if why:
+        return ToolResult(why, ok=False)
+    try:
+        x, y = _element_point(el, "click_text")
+    except OffScreen as e:
+        return ToolResult(f"Not clicked: {e}", ok=False)
+    actuator.click(x, y, button=button, clicks=2 if double else 1, checked=True)
+    more = ""
+    if len(ties) > 1 and nth is None:
+        more = f" ('{text}' is on screen {len(ties)} times; I clicked the first. Pass nth to pick another.)"
+    src = {"pixels": " (read from the screen pixels)", "accessibility": "", "screenshot": ""}.get(where, "")
+    return _observe(f"Clicked {el.control_type} '{el.name}'{src}.{more}")
+
+
+@tool(
+    "zoom",
+    "Look closer at part of the latest screenshot: x1,y1 to x2,y2 in its pixels. Returns a sharp, enlarged close-up; "
+    "a click(x, y) or drag right after uses the CLOSE-UP's pixels. Use it before clicking something small (a tiny "
+    "icon, a checkbox, a spot on a map or canvas) that has no numbered control.",
+    {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}},
+    ["x1", "y1", "x2", "y2"],
+    category="screen",
+    ui_thread=True,
+)
+def zoom(x1: int, y1: int, x2: int, y2: int) -> ToolResult:
+    base = _frame()
+    base = getattr(base, "zoom_of", None) or base
+    box = aim.zoom_region(x1, y1, x2, y2, base.scaled_size)
+    z = aim.zoom_frame(base, box)
+    img = z.image.copy()
+    draw = ImageDraw.Draw(img)
+    font = _font(14)
+    lines = []
+    for el in STATE.get("elements") or []:
+        l_, t_ = z.to_image(el.rect[0], el.rect[1])
+        r_, b_ = z.to_image(el.rect[2], el.rect[3])
+        if r_ < 0 or b_ < 0 or l_ >= img.width or t_ >= img.height:
+            continue
+        color = _COLORS[el.id % len(_COLORS)]
+        draw.rectangle([l_, t_, r_, b_], outline=color, width=2)
+        draw.text((l_ + 3, t_ + 1), str(el.id), fill=color, font=font)
+        cx, cy = z.to_image(*el.center)
+        lines.append(f"[{el.id}] {el.control_type} '{el.name}' at ({cx},{cy}) in the close-up")
+    STATE["frame"] = z
+    w, h = z.scaled_size
+    text = (f"Close-up of ({box[0]},{box[1]})-({box[2]},{box[3]}) of the screenshot, enlarged to {w}x{h}. Your next "
+            f"click(x, y) uses THIS image's pixels (x 0-{w - 1}, y 0-{h - 1}). Numbered controls keep their ids.")
+    if lines:
+        text += "\n" + "\n".join(lines[:40])
+    return ToolResult(text, image_b64=capture.to_b64_jpeg(img))
 
 
 @tool(
@@ -260,10 +527,52 @@ def type_text(text: str, element_id: int | None = None, press_enter: bool = Fals
     actuator.type_text(text)
     check = ""
     if press_enter:
+        box = uia.focused_element()
         before = uia.focused_value()
         actuator.hotkey(["enter"])
         check = send_check(text, before)
+        if "still-in-box" in check:
+            check = send_with_button(text, box) or check
     return _observe(f"Typed {len(text)} characters{' and pressed Enter' if press_enter else ''}.{check}")
+
+
+_SEND_NAMES = re.compile(r"^(send|send now|send message|send reply|post|reply|bhejo|bhejein|بھیجیں)$", re.I)
+
+
+def send_with_button(text: str, box=None) -> str:
+    """Enter left the text in the box (LinkedIn's message box does that): find the box's own Send button and press
+    it, then check the box again. '' when there is no such button or it didn't help. JARVIS_SEND_BUTTON=off."""
+    if os.environ.get("JARVIS_SEND_BUTTON", "on").lower() == "off":
+        return ""
+    try:
+        found = uia.interactive_elements(max_elements=400, time_budget=2.0, scan=400)
+    except Exception:
+        return ""
+    buttons = [e for e in found if e.control_type in ("Button", "Hyperlink") and _SEND_NAMES.match((e.name or "").strip())]
+    if not buttons:
+        return ""
+    box_rect = uia.rect_of(box) if box is not None else None
+    if box_rect:
+        bx, by = box_rect[2], box_rect[3]  # the box's bottom-right corner: a Send button sits next to it
+        buttons.sort(key=lambda e: (e.center[0] - bx) ** 2 + (e.center[1] - by) ** 2)
+    else:
+        buttons = buttons[::-1]  # no box: the last one on the page (the open message box)
+    pick = buttons[0]
+    try:
+        x, y = grounding.physical_send(*pick.center, "send_button")  # the HUD steps aside if it covers the button
+    except Exception:
+        return ""
+    actuator.click(x, y, checked=True)
+    time.sleep(0.8)
+    after = uia.value_of(box) if box is not None else None
+    t = " ".join(text.split())[:200]
+    if after is not None and t and t not in " ".join(after.split()):
+        return (f" [send-check: cleared] Enter didn't send it, so I pressed the '{pick.name}' button: the box is empty "
+                "now, so it was sent. [send-trick: enter-fails]")
+    if after is not None and t and t in " ".join(after.split()):
+        return (f" [send-check: still-in-box] Enter didn't send it and neither did the '{pick.name}' button: the text "
+                "is still in the box, so it was NOT sent.")
+    return f" [send-check: unknown] Enter didn't send it, so I pressed the '{pick.name}' button. Check the screen."
 
 
 def send_check(text: str, before: str | None, wait: float = 0.6) -> str:
@@ -293,9 +602,12 @@ def send_check(text: str, before: str | None, wait: float = 0.6) -> str:
 def press_keys(keys: list[str]) -> ToolResult:
     _front()
     norm = actuator.normalize_keys(keys)
+    box = uia.focused_element() if norm == ["enter"] else None
     before = uia.focused_value() if norm == ["enter"] else None
     actuator.hotkey(keys)
     check = send_check(before, before) if before and before.strip() else ""
+    if "still-in-box" in check and before:
+        check = send_with_button(before, box) or check
     return _observe(f"Pressed {'+'.join(norm)}.{check}")
 
 

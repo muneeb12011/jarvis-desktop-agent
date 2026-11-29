@@ -100,9 +100,10 @@ const S = {
     memKind: "",
     conns: [],
     reminders: [],
+    intel: null,
     tab: "chat",
     mode: (store.get("mode") || "do"),
-    speak: store.get("speak") === "1",
+    speak: store.get("speak") !== "0", // on unless you turned it off: on the PC you couldn't hear the replies
     autoSend: store.get("autosend") !== "0",
     pending: [], // base64 pictures waiting to be sent
     pendingFiles: [], // files uploaded to the PC, waiting to be sent
@@ -386,7 +387,19 @@ function onMessage(m) {
         case "rejected":
             toast(m.reason || "Not allowed.", true);
             return;
+        case "intel":
+            if (m.error)
+                toast(m.error, true);
+            else if (m.message)
+                toast(m.message);
+            if (m.events) {
+                S.intel = m;
+                renderIntel();
+            }
+            return;
         case "reminder":
+            if (m.kind === "intel")
+                intelLoad();
             addFeed({ type: "reminder", text: m.text, kind: m.kind });
             vibrate([60, 40, 60]);
             localNotify(m.kind === "job" ? `${S.name} finished` : "Reminder", m.text, "r-" + Date.now());
@@ -502,6 +515,8 @@ function addFeed(item) {
         S.feed.splice(0, S.feed.length - 120);
     renderFeed();
 }
+const feedDrawn = new WeakSet(); // only bubbles that are new animate in (re-renders stay still)
+const cardsShown = new Set();
 function renderFeed() {
     const list = $("feed");
     const nodes = [];
@@ -547,6 +562,10 @@ function renderFeed() {
         else {
             li = h("li", "sys" + (f.level === "warn" || f.level === "error" ? " warn" : ""));
             li.textContent = f.text;
+        }
+        if (!feedDrawn.has(f)) {
+            feedDrawn.add(f);
+            li.classList.add("new");
         }
         nodes.push(li);
     }
@@ -693,8 +712,9 @@ let holdMode = false;
 function voiceSupported() {
     return !!(window.isSecureContext && navigator.mediaDevices?.getUserMedia);
 }
+let recStarting = false;
 async function startRecording() {
-    if (recording)
+    if (recording || recStarting)
         return;
     if (!voiceSupported()) {
         $("input").focus();
@@ -705,15 +725,28 @@ async function startRecording() {
     stopSpeaking();
     if (S.mode === "talk")
         send({ type: "talk_stop" });
+    // Make the audio context now, inside the tap: iPhones only let a page start audio during a tap, and after the
+    // permission prompt below that tap is over (a context made then stays "suspended" and records nothing).
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    ctx.resume().catch(() => undefined);
+    recStarting = true; // a second tap while the permission prompt is open must not start another recording
     try {
         recStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     }
-    catch {
-        toast("Allow the microphone to talk to Zuvo.", true);
+    catch (e) {
+        recStarting = false;
+        ctx.close().catch(() => undefined);
+        const name = e.name || "";
+        toast(name === "NotAllowedError" || name === "SecurityError"
+            ? "The microphone is blocked. Allow it for this site in your browser's settings (the lock or ⓘ next to the address)."
+            : name === "NotFoundError" ? "No microphone found on this phone." : "The microphone is busy in another app. Close it and try again.", true);
         return;
     }
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    recCtx = new Ctx();
+    recStarting = false;
+    if (ctx.state !== "running")
+        await ctx.resume().catch(() => undefined);
+    recCtx = ctx;
     recRate = recCtx.sampleRate;
     const src = recCtx.createMediaStreamSource(recStream);
     recNode = recCtx.createScriptProcessor(4096, 1, 1);
@@ -854,10 +887,38 @@ const speechQueue = [];
 function unlockAudio() {
     if (audioUnlocked)
         return;
-    audioUnlocked = true;
-    // iOS only lets a page play sound after a tap: a silent play inside the tap unlocks the element for later.
+    // Phones only let a page play sound after a tap: a silent play inside the tap unlocks the element for later.
+    // It only counts once it really played; until then every tap tries again (it used to try once and give up).
+    if (!player.paused || speechQueue.length)
+        return; // never cut off a reply that is playing
+    player.muted = false;
+    player.volume = 1;
     player.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
-    player.play().catch(() => undefined);
+    player.play().then(() => { audioUnlocked = true; }).catch(() => undefined);
+}
+document.addEventListener("pointerdown", () => unlockAudio(), { capture: true, passive: true });
+// The browser refused to play a reply without a tap: show one button that plays it (nothing was heard before).
+let blockedAudio = "";
+function askTapToHear(url) {
+    blockedAudio = url;
+    let b = document.getElementById("tapToHear");
+    if (!b) {
+        b = document.createElement("button");
+        b.id = "tapToHear";
+        b.textContent = `🔊 Tap to hear ${S.name}`;
+        b.setAttribute("style", "position:fixed;left:50%;bottom:92px;transform:translateX(-50%);z-index:50;padding:12px 18px;" +
+            "border-radius:24px;border:0;background:#2f81f7;color:#fff;font-weight:600;box-shadow:0 4px 14px #0008");
+        b.addEventListener("click", () => {
+            b?.remove();
+            const url2 = blockedAudio;
+            blockedAudio = "";
+            if (!url2)
+                return;
+            player.src = url2;
+            player.play().then(() => { audioUnlocked = true; }).catch(() => toast("This phone blocked the sound. Check it isn't on silent.", true));
+        });
+        document.body.appendChild(b);
+    }
 }
 function stopSpeaking() {
     speechQueue.length = 0;
@@ -900,8 +961,17 @@ function playNext() {
     if (!next)
         return;
     player.src = next;
+    player.muted = false;
     player.onended = () => { URL.revokeObjectURL(next); playNext(); };
-    player.play().catch(() => playNext());
+    player.play().then(() => { audioUnlocked = true; }).catch((e) => {
+        if (e?.name === "NotAllowedError") {
+            audioUnlocked = false;
+            askTapToHear(next); // the rest waits until you tap
+            player.onended = () => { URL.revokeObjectURL(next); playNext(); };
+            return;
+        }
+        playNext();
+    });
 }
 // Talk mode: sentences arrive as audio (sometimes in pieces), in order.
 const talkParts = new Map();
@@ -1045,6 +1115,13 @@ function renderApprovals() {
         }
         return card;
     }));
+    for (const el of Array.from(box.children)) {
+        const key = el.dataset.id || el.dataset.proof || "";
+        if (key && !cardsShown.has(key)) {
+            cardsShown.add(key);
+            el.classList.add("new");
+        }
+    }
     clearInterval(approvalTimer);
     if (items.length) {
         approvalTimer = window.setInterval(() => {
@@ -1059,7 +1136,12 @@ function renderApprovals() {
     const n = items.length + proofs.length + [...S.teams.values(), ...S.jobs.values()].filter(isLive).length;
     const badge = $("taskBadge");
     badge.hidden = !n;
-    badge.textContent = String(n);
+    if (badge.textContent !== String(n)) {
+        badge.textContent = String(n);
+        badge.classList.remove("bump");
+        void badge.offsetWidth;
+        badge.classList.add("bump");
+    }
     try {
         navigator.setAppBadge?.(items.length).catch(() => undefined);
     }
@@ -1097,6 +1179,106 @@ function renderTasks() {
         })
         : [h("li", "empty", "Nothing scheduled.")]));
     renderApprovals();
+}
+// ------------------------------------------------------------------ alerts (Intelligence)
+const INTEL_WHY = { sent: "alerted", sent_after_quiet: "after quiet hours", quiet: "quiet hours", below: "no alert", duplicate: "duplicate", limit: "hourly limit", muted: "muted", snoozed: "snoozed", off: "alerts off" };
+function intelLoad() {
+    if (ws && ws.readyState === WebSocket.OPEN)
+        send({ type: "intel", op: "list" });
+}
+function intelLink(url) {
+    if (!/^https?:\/\//i.test(url || ""))
+        return null;
+    const a = h("a", "ghost small", "Open ↗");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+}
+function intelFinding(f) {
+    const li = h("li", "item" + (f.suggestions.some((x) => x.status === "pending") ? " attn" : ""));
+    const head = h("div", "itemHead");
+    head.append(h("div", "itemTitle", f.title), h("span", "tag", f.priority >= 3 ? "urgent" : f.priority === 2 ? "high" : "info"));
+    li.appendChild(head);
+    li.appendChild(h("div", "itemSub", `${f.source} · ${ago(f.ts)}`));
+    const m = f.meeting;
+    if (m) {
+        const when = new Date(m.start).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+        const clash = m.conflicts && m.conflicts.length ? ` · clashes with "${m.conflicts[0].title}"` : m.already_booked ? " · already booked" : " · you're free";
+        li.appendChild(h("div", "itemSub", `Proposed ${when} (${m.minutes} min)${clash}`));
+    }
+    if (f.cause_hint)
+        li.appendChild(h("div", "itemSub", "Error: " + f.cause_hint));
+    if (f.diagnosis) {
+        const d = h("details", "intelMore");
+        d.append(h("summary", "", "What failed"), h("pre", "intelText", f.diagnosis));
+        li.appendChild(d);
+    }
+    for (const sg of f.suggestions) {
+        const box = h("div", "intelSugg");
+        box.append(h("div", "itemTitle", sg.label), h("pre", "intelText", sg.detail));
+        const row = h("div", "row");
+        if (sg.status === "pending") {
+            row.append(button("Approve", "btn small good", () => { send({ type: "intel", op: "decide", event_id: f.id, id: sg.id, approve: true }); vibrate(20); }), button("Reject", "ghost small", () => send({ type: "intel", op: "decide", event_id: f.id, id: sg.id, approve: false })));
+        }
+        else
+            row.appendChild(h("span", "tag", sg.status));
+        if (sg.result)
+            row.appendChild(h("span", "itemSub", sg.result));
+        box.appendChild(row);
+        li.appendChild(box);
+    }
+    const link = intelLink(f.url);
+    if (link)
+        li.appendChild(link);
+    return li;
+}
+function renderIntel() {
+    const v = S.intel;
+    if (!v)
+        return;
+    const problems = v.sources.filter((x) => x.last_error || x.paused).length;
+    const snoozed = Object.values(v.alerts.snoozed || {}).some((t) => t > Date.now() / 1000) || !!(v.alerts.snoozed || {})["*"];
+    $("intelSummary").textContent = !v.running ? "The monitor isn't running on your PC." :
+        `${v.sources.length} watched${problems ? ` · ${problems} with a problem` : ""}${v.alerts.enabled ? "" : " · alerts off"}${snoozed ? " · snoozed" : ""}`;
+    $("intelLevel").value = String(Math.max(1, v.alerts.min_priority));
+    $("intelSnooze").textContent = (v.alerts.snoozed || {})["*"] ? "Un-snooze" : "Snooze 1 h";
+    const sg = v.suggestions.filter((f) => f.suggestions.length || f.cause_hint || f.meeting);
+    $("intelSugg").replaceChildren(...sg.map(intelFinding));
+    const evs = v.events.filter((e) => e.status !== "dismissed").slice(0, 15);
+    $("intelEvents").replaceChildren(...(evs.length ? evs.map((e) => {
+        const li = h("li", "item p" + e.priority);
+        const head = h("div", "itemHead");
+        head.append(h("div", "itemTitle", e.title), h("span", "tag", INTEL_WHY[e.alert] || e.alert || "new"));
+        li.appendChild(head);
+        li.appendChild(h("div", "itemSub", `${e.source} · ${ago(e.ts)}`));
+        if (e.content)
+            li.appendChild(h("pre", "intelText", e.content));
+        const row = h("div", "row");
+        const link = intelLink(e.url);
+        if (link)
+            row.appendChild(link);
+        row.appendChild(button("Dismiss", "ghost small", () => send({ type: "intel", op: "dismiss", event_id: e.id })));
+        row.appendChild(button("Snooze source", "ghost small", () => send({ type: "intel", op: "snooze", source: e.source, minutes: 60 })));
+        li.appendChild(row);
+        return li;
+    }) : [h("li", "empty", "No events yet.")]));
+    $("intelSources").replaceChildren(...(v.sources.length ? v.sources.map((x) => {
+        const li = h("li", "item");
+        const head = h("div", "itemHead");
+        head.append(h("div", "itemTitle", x.name), h("span", "tag", x.paused ? "needs sign-in" : x.last_error ? "problem" : "ok"));
+        li.appendChild(head);
+        li.appendChild(h("div", "itemSub", x.last_error || `checked ${ago(x.last_ok) || "not yet"}`));
+        li.appendChild(button("Check now", "ghost small", () => send({ type: "intel", op: "check", key: x.key })));
+        return li;
+    }) : [h("li", "empty", "Nothing watched yet. Connect services or add watches on the PC.")]));
+    $("intelRules").replaceChildren(...(v.alerts.rules.length ? v.alerts.rules.map((r) => {
+        const li = h("li", "item");
+        const head = h("div", "itemHead");
+        head.append(h("div", "itemTitle", `${r.action === "mute" ? "Mute" : "Alert"}: ${r.source} ${r.type !== "*" ? r.type : ""}`), button("Remove", "ghost small danger", () => send({ type: "intel", op: "rule_remove", id: r.id })));
+        li.appendChild(head);
+        return li;
+    }) : [h("li", "empty", "No rules.")]));
 }
 function teamCard(t) {
     const li = h("li", "item" + (t.agents?.some((a) => a.waiting) ? " attn" : ""));
@@ -1479,10 +1661,14 @@ function renderPhone() {
         ih.textContent = "In your browser's menu, choose Install app or Add to Home screen.";
         ib.hidden = true;
     }
+    const ownCert = location.protocol === "https:" && location.port !== "" && location.port !== "443";
+    $("trustCard").hidden = !ownCert;
     $("linkInfo").textContent =
-        location.protocol === "https:"
-            ? `Connected securely through ${location.host}. Works anywhere your phone has internet.`
-            : `Connected over your Wi-Fi (${location.host}). Away from home, use the secure address shown on the PC.`;
+        ownCert
+            ? `Encrypted over your Wi-Fi (${location.host}) with your PC's own certificate. Away from home, use the Tailscale address shown on the PC.`
+            : location.protocol === "https:"
+                ? `Connected securely through ${location.host}. Works anywhere your phone has internet.`
+                : `Connected over your Wi-Fi (${location.host}). Away from home, use the secure address shown on the PC.`;
     const banner = $("banner");
     if (!window.isSecureContext && !store.get("httpOk")) {
         banner.hidden = false;
@@ -1492,9 +1678,23 @@ function renderPhone() {
         banner.hidden = true;
 }
 // ------------------------------------------------------------------ tabs
+const TAB_ORDER = ["chat", "tasks", "screen", "more"];
 function setTab(tab) {
+    const from = TAB_ORDER.indexOf(S.tab), to = Math.max(0, TAB_ORDER.indexOf(tab));
+    const changed = S.tab !== tab;
     S.tab = tab;
-    document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.dataset.tab !== tab));
+    $("tabs").style.setProperty("--i", String(to)); // the sliding highlight under the active tab
+    document.querySelectorAll(".tab").forEach((t) => {
+        t.hidden = t.dataset.tab !== tab;
+        if (!t.hidden && changed) {
+            t.classList.remove("enter");
+            t.style.setProperty("--dir", to >= from ? "1" : "-1");
+            void t.offsetWidth; // restart the entrance animation
+            t.classList.add("enter");
+        }
+    });
+    if (changed)
+        vibrate(6);
     document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
     if (tab === "screen")
         screenLoop();
@@ -1502,6 +1702,8 @@ function setTab(tab) {
         clearTimeout(screenTimer);
     if (tab === "more")
         loadMemories();
+    if (tab === "tasks")
+        intelLoad();
     if (tab === "chat") {
         const f = $("feed");
         f.scrollTop = f.scrollHeight;
@@ -1629,6 +1831,16 @@ function wire() {
     };
     $("deBtn").addEventListener("click", () => deSend(false));
     $("deCheckBtn").addEventListener("click", () => deSend(true));
+    $("intelReload").addEventListener("click", () => send({ type: "intel", op: "list" }));
+    $("intelLevel").addEventListener("change", () => send({ type: "intel", op: "alerts", changes: { min_priority: Number($("intelLevel").value) } }));
+    $("intelSnooze").addEventListener("click", () => send({ type: "intel", op: "snooze", source: "*", minutes: S.intel && (S.intel.alerts.snoozed || {})["*"] ? 0 : 60 }));
+    $("intelRuleBtn").addEventListener("click", () => {
+        const src = $("intelRuleSource");
+        if (!src.value.trim())
+            return toast("Type a source first, e.g. slack:*");
+        send({ type: "intel", op: "rule_add", rule: { source: src.value.trim(), action: $("intelRuleAction").value } });
+        src.value = "";
+    });
     $("teamBtn").addEventListener("click", () => {
         const g = $("teamGoal");
         if (!g.value.trim())

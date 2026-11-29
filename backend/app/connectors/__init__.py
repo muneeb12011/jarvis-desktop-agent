@@ -17,16 +17,22 @@ Safety rules every connection follows (see base.Action):
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
+import os
 import re
+import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+from .. import config
 from ..autonomy import HardConfirm
 from . import vault
-from .base import Action, Connector
+from .base import Action, Connector, EventSource, Field, PollResult  # noqa: F401  (re-exported for plugins)
 from .google import Google, sign_in
 from .http import ApiError
 from .services import Discord, GitHub, HubSpot, Notion, Slack, Telegram, WhatsApp
@@ -40,6 +46,9 @@ CONNECTORS: dict[str, Connector] = {
         Google(), Slack(), Notion(), GitHub(), Telegram(), WhatsApp(), Discord(), HubSpot(), Meta(), X(), LinkedIn()
     )
 }
+BUILTIN_IDS = frozenset(CONNECTORS)
+_plugin_files: dict[str, str] = {}  # plugin connection id -> file it came from
+_ID_RX = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 
 _state: dict[str, dict] = {}  # id -> {"error": str, "checked": float}
 _lock = threading.RLock()
@@ -71,6 +80,202 @@ def redact(text: str, extra: tuple[str, ...] = ()) -> str:
     return text
 
 
+# ---------------------------------------------------------------- on/off state (not secret)
+#
+# connections_state.json in the data folder: {"github": {"enabled": false, "sources_off": ["notifications"]}}.
+# "Disabled" keeps the key in the vault but removes the tools and stops monitoring; "Disconnect" deletes the key.
+
+
+def _state_path() -> Path:
+    return config.DATA_DIR / "connections_state.json"
+
+
+def _read_state() -> dict:
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_state(data: dict) -> None:
+    path = _state_path()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".connstate-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def enabled(cid: str) -> bool:
+    return bool(_read_state().get(cid, {}).get("enabled", True))
+
+
+def active(cid: str) -> bool:
+    """Connected, switched on, and not waiting for a new sign-in: its tools exist and it may be monitored."""
+    conn = CONNECTORS.get(cid)
+    return bool(conn and conn.connected() and enabled(cid))
+
+
+def set_enabled(cid: str, on: bool) -> dict:
+    conn = CONNECTORS.get(cid)
+    if not conn:
+        return {"ok": False, "message": "Unknown connection."}
+    with _lock:
+        data = _read_state()
+        data.setdefault(cid, {})["enabled"] = bool(on)
+        _write_state(data)
+    if on and conn.connected():
+        n = _register(conn)
+        return {"ok": True, "message": f"{conn.name} switched on ({n} abilities)."}
+    _unregister(cid)
+    conn.close()
+    return {"ok": True, "message": f"{conn.name} switched off. Its key stays saved; switch it on again any time."}
+
+
+def source_enabled(cid: str, key: str) -> bool:
+    off = _read_state().get(cid, {}).get("sources_off") or []
+    conn = CONNECTORS.get(cid)
+    src = next((s for s in (conn.sources() if conn else []) if s.key == key), None)
+    if key in off:
+        return False
+    on = _read_state().get(cid, {}).get("sources_on") or []
+    return key in on or bool(src and src.default_on)
+
+
+def set_source_enabled(cid: str, key: str, on: bool) -> dict:
+    conn = CONNECTORS.get(cid)
+    if not conn or key not in {s.key for s in conn.sources()}:
+        return {"ok": False, "message": "Unknown source."}
+    with _lock:
+        data = _read_state()
+        st = data.setdefault(cid, {})
+        off = set(st.get("sources_off") or [])
+        on_set = set(st.get("sources_on") or [])
+        (off.discard if on else off.add)(key)
+        (on_set.add if on else on_set.discard)(key)
+        st["sources_off"], st["sources_on"] = sorted(off), sorted(on_set)
+        _write_state(data)
+    return {"ok": True, "message": f"Watching {key} turned {'on' if on else 'off'}."}
+
+
+def active_sources() -> list[tuple[str, Connector, EventSource]]:
+    """(source key "cid:key", connection, source) for every source the monitor should check now."""
+    out = []
+    for cid, conn in CONNECTORS.items():
+        if not active(cid):
+            continue
+        try:
+            srcs = conn.sources()
+        except Exception:
+            logger.warning("%s: listing its event sources failed", cid, exc_info=True)
+            continue
+        out += [(f"{cid}:{s.key}", conn, s) for s in srcs if source_enabled(cid, s.key)]
+    return out
+
+
+def permissions(conn: Connector) -> dict:
+    """What a connection can do, grouped by how much approval it needs. Derived from its actions, so it can't drift."""
+    groups: dict[str, list[str]] = {"reads": [], "changes_yours": [], "reaches_others": []}
+    for a in conn.actions():
+        if a.approval == "none":
+            groups["reads"].append(a.name)
+        elif a.approval == "ask":
+            groups["changes_yours"].append(a.name)
+        else:
+            groups["reaches_others"].append(a.name)
+    return {**groups, "scopes": list(conn.scopes), "watches": [s.name for s in conn.sources()]}
+
+
+def health(cid: str) -> dict:
+    """Call the service once and time it. Updates the error state the HUD and the monitor read."""
+    conn = CONNECTORS.get(cid)
+    if not conn or not conn.connected():
+        return {"id": cid, "status": "not_connected", "ok": False, "message": "Not connected."}
+    if not enabled(cid):
+        return {"id": cid, "status": "disabled", "ok": False, "message": "Switched off."}
+    started = time.monotonic()
+    try:
+        account = conn.check(conn.creds())
+    except Exception as e:
+        msg = redact(str(e) if isinstance(e, ApiError) else f"{type(e).__name__}: {e}")
+        _mark_error(cid, msg, reconnect=isinstance(e, ApiError) and e.reconnect)
+        status = "needs_sign_in" if isinstance(e, ApiError) and e.reconnect else "error"
+        return {"id": cid, "status": status, "ok": False, "message": msg}
+    ms = int((time.monotonic() - started) * 1000)
+    with _lock:
+        _state[cid] = {"error": "", "checked": time.time(), "latency_ms": ms}
+    return {"id": cid, "status": "connected", "ok": True, "message": f"Working ({ms} ms). Connected as {account}.",
+            "latency_ms": ms}
+
+
+def status_of(cid: str) -> str:
+    conn = CONNECTORS.get(cid)
+    if not conn or not conn.connected():
+        return "not_connected"
+    if not enabled(cid):
+        return "disabled"
+    st = _state.get(cid, {})
+    if st.get("reconnect"):
+        return "needs_sign_in"
+    return "error" if st.get("error") else "connected"
+
+
+# ---------------------------------------------------------------- installable connections
+#
+# A connection that isn't built in is one .py file in <data folder>/connectors/ that defines a Connector
+# subclass. It is loaded at start-up (and by reload_plugins), it can't replace a built-in one, and a file that
+# fails to load is reported and skipped. Remove it = Disconnect, then delete the file. Like the existing
+# Python plugins folder, only put files you trust there: they run as Zuvo.
+
+
+def plugins_dir() -> Path:
+    return config.DATA_DIR / "connectors"
+
+
+def reload_plugins() -> list[dict]:
+    report = []
+    for cid in list(_plugin_files):
+        if cid in CONNECTORS:
+            CONNECTORS[cid].close()
+            _unregister(cid)
+            CONNECTORS.pop(cid, None)
+    _plugin_files.clear()
+    folder = plugins_dir()
+    if not folder.is_dir():
+        return report
+    for path in sorted(folder.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        name = f"zuvo_connector_{path.stem}"
+        try:
+            spec = importlib.util.spec_from_file_location(name, path)
+            if not spec or not spec.loader:
+                raise ImportError("can't load")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            found = [
+                obj for obj in vars(mod).values()
+                if isinstance(obj, type) and issubclass(obj, Connector) and obj is not Connector and obj.__module__ == name
+            ]
+            if not found:
+                raise ValueError("no Connector subclass in the file")
+            for cls in found:
+                conn = cls()
+                if not _ID_RX.match(conn.id or ""):
+                    raise ValueError(f"bad id {conn.id!r} (lowercase letters, digits, _)")
+                if conn.id in CONNECTORS:
+                    raise ValueError(f"id {conn.id!r} is already taken")
+                CONNECTORS[conn.id] = conn
+                _plugin_files[conn.id] = str(path)
+                report.append({"file": path.name, "id": conn.id, "ok": True})
+        except Exception as e:
+            logger.warning("Connection plugin %s skipped: %s", path.name, e)
+            sys.modules.pop(name, None)
+            report.append({"file": path.name, "ok": False, "message": f"{type(e).__name__}: {e}"})
+    return report
+
+
 # ---------------------------------------------------------------- tools
 
 
@@ -100,7 +305,7 @@ def _wrap(conn: Connector, action: Action):
             out = action.func(**kwargs)
         except ApiError as e:
             if e.reconnect:
-                _mark_error(conn.id, str(e))
+                _mark_error(conn.id, redact(str(e)), reconnect=True)
             return ToolResult(redact(str(e)), ok=False)
         except Exception as e:  # never crash the agent loop, and never echo a key in an error
             logger.warning("%s failed: %s", action.name, type(e).__name__)
@@ -151,7 +356,7 @@ def register_all() -> list[dict]:
     _register_status_tool()
     status = []
     for cid, conn in CONNECTORS.items():
-        if not conn.connected():
+        if not conn.connected() or not enabled(cid):
             _unregister(cid)
             continue
         n = _register(conn)
@@ -171,9 +376,9 @@ def keyword_routes() -> list[tuple[str, str]]:
 # ---------------------------------------------------------------- HUD
 
 
-def _mark_error(cid: str, message: str) -> None:
+def _mark_error(cid: str, message: str, reconnect: bool = False) -> None:
     with _lock:
-        _state[cid] = {"error": message, "checked": time.time()}
+        _state[cid] = {"error": message, "checked": time.time(), "reconnect": reconnect}
 
 
 def public_list() -> list[dict]:
@@ -212,6 +417,15 @@ def public_list() -> list[dict]:
                 "error": st.get("error", ""),
                 "tools": [a.name for a in conn.actions()],
                 "encrypted": vault.scheme() == "dpapi",
+                "enabled": enabled(cid),
+                "status": status_of(cid),
+                "builtin": cid in BUILTIN_IDS,
+                "permissions": permissions(conn),
+                "can_revoke": type(conn).revoke is not Connector.revoke,
+                "sources": [
+                    {"key": s.key, "name": s.name, "interval": s.interval, "on": source_enabled(cid, s.key)}
+                    for s in conn.sources()
+                ],
             }
         )
     return out
@@ -306,23 +520,41 @@ def test(cid: str) -> dict:
         account = conn.check(conn.creds())
     except Exception as e:
         msg = redact(str(e) if isinstance(e, ApiError) else f"{type(e).__name__}: {e}")
-        _mark_error(cid, msg)
+        _mark_error(cid, msg, reconnect=isinstance(e, ApiError) and e.reconnect)
         return {"ok": False, "message": msg}
     with _lock:
         _state.pop(cid, None)
     return {"ok": True, "message": f"Working. Connected as {account}."}
 
 
-def disconnect(cid: str) -> dict:
+def disconnect(cid: str, revoke: bool = True) -> dict:
+    """Remove the tools, stop monitoring, delete the key from this PC, and (where the service allows it) ask the
+    service to cancel the key too. The local delete happens even if the service can't be reached."""
     conn = CONNECTORS.get(cid)
     if not conn:
         return {"ok": False, "message": "Unknown connection."}
+    creds = conn.creds()
+    revoked, note = False, ""
+    if revoke and creds and type(conn).revoke is not Connector.revoke:
+        try:
+            revoked = bool(conn.revoke(creds))
+        except Exception as e:
+            note = redact(f" {conn.name} couldn't be told to cancel it ({type(e).__name__}); remove Zuvo's access on its website.")
+    elif creds and conn.docs_url:
+        note = f" To cancel the key itself, remove it on {conn.name}'s website: {conn.docs_url}"
     conn.close()
     _unregister(cid)
     vault.remove(cid)
     with _lock:
         _state.pop(cid, None)
-    return {"ok": True, "message": f"{conn.name} disconnected and its key deleted from this PC."}
+    try:
+        from .. import events
+
+        events.forget_source(cid)
+    except Exception:
+        logger.debug("forgetting %s's monitor state failed", cid, exc_info=True)
+    tail = f" {conn.name} confirmed the access is cancelled." if revoked else note
+    return {"ok": True, "revoked": revoked, "message": f"{conn.name} disconnected and its key deleted from this PC.{tail}"}
 
 
 # ---------------------------------------------------------------- the model's view

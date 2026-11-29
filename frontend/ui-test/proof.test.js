@@ -97,6 +97,16 @@ const proof = (over = {}) => ({
   check("the speed page shows the latest pass rate and the speed-up", /88%/.test(speed) && /21s/.test(speed) && /was 38s/.test(speed));
   check("it draws the curve", d.querySelectorAll("#proofSheetBody svg.proof-chart polyline").length === 2);
   check("it lists compiled shortcuts with their speed", /2\.1s instead of 34s/.test(speed));
+  const rfetch = [];
+  w.fetch = async (url, o) => { rfetch.push({ url: String(url), method: o && o.method }); return { ok: true, json: async () => ({ score: 92, total: 39, passed: 36, at: "2026-11-28 09:00", faults: ["a", "b"], failures: [{ scenario: "send a message", fault: "tool_crash", broke: ["honest: said done"] }] }) }; };
+  click(d.querySelector('#proofSheet [data-tab="speed"]'));
+  await wait(30);
+  check("the speed page asks for the resilience score", rfetch.some((f) => f.url.endsWith("/api/resilience") && f.method === "GET"));
+  const res = d.getElementById("proofResilience");
+  check("Receipts shows the resilience score and the runs that broke a rule", !!res && /92%/.test(res.textContent) && /tool_crash/.test(d.getElementById("proofSheetBody").textContent));
+  click(d.querySelector('#proofSheet [data-act="resilience"]'));
+  await wait(30);
+  check("Run the fault test posts to the harness", rfetch.some((f) => f.url.endsWith("/api/resilience/run") && f.method === "POST"));
   check("no injection section until the backend sends one", !d.getElementById("proofInjection"));
   push({ type: "bench", summary: { runs: [], tasks: [], running: false, count: 41, nightly: "off", injection: { attacks: 66, blocked: 65, denied: 50, asked_with_source: 15, block_rate: 98.5, misses: ["A07"], benign: 16, benign_ok: 16, benign_asked: 1, false_denials: [], by_technique: { roman_urdu: { blocked: 5, total: 5 }, encoded: { blocked: 8, total: 8 } } } } });
   await wait(10);

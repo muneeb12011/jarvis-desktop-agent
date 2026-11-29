@@ -284,6 +284,11 @@ def _problems(item: dict, post: dict, others: list[str], rules: Rules) -> list[s
         out.append("contains a hashtag, and you asked for none")
     if not rules.allow_links and _LINK.search(text):
         out.append("contains a link; comments with links look like spam and are often removed")
+    from .msgcheck import FALSE_SENT
+
+    sent = FALSE_SENT.search(text)
+    if sent:
+        out.append(f'says "{sent.group(0)}" but nothing was sent or attached; offer to send it instead')
     if _PROMO.search(text):
         out.append("sounds like self-promotion ('DM me', 'check out my...'); say something useful instead")
     source = _tokens(f"{post['title']} {post['excerpt']}")

@@ -77,17 +77,46 @@ def read_webpage(url: str, max_chars: int = 8000) -> str:
 
 @tool(
     "open_url",
-    "Open a URL in the default browser. For a plain search, pass a search URL.",
+    "Open a URL (or a local file) in the user's browser: with the Chrome-only preference, a new tab in their own "
+    "open, signed-in Chrome (or the blank New Tab they opened). For a plain search, pass a search URL. New blank "
+    "documents: word.new, excel.new, powerpoint.new, docs.new, sheets.new.",
     {"url": {"type": "string"}},
     ["url"],
     category="web",
     mutates=True,
 )
 def open_url(url: str) -> str:
-    if not re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
+    if re.match(r"^[a-z]:[\\/]", url, re.I):  # a Windows path (C:\...) is a file, not a scheme
+        url = "file:///" + url.replace("\\", "/")
+    elif not re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
         url = "https://" + url
+    return _browse(url)
+
+
+def _browse(url: str) -> str:
+    from .. import chrome, standing_prefs
+
+    if standing_prefs.chrome_only():
+        return chrome.open_url(url)
     webbrowser.open(url)
     return f"Opened {url}"
+
+
+@tool(
+    "chrome_tab",
+    "Work in the user's own open Chrome window (the one you were last working in): action new_tab (optionally with "
+    "text = a URL or words to search), search (type text into the tab in front's address bar), go (open a URL in "
+    "the tab in front), close (close the tab in front). Use this for 'open a new tab', 'search X', 'close this tab'.",
+    {"action": {"type": "string", "enum": ["new_tab", "search", "go", "close"]}, "text": {"type": "string"}},
+    ["action"],
+    category="web",
+    ui_thread=True,
+    mutates=True,
+)
+def chrome_tab(action: str, text: str = "") -> str:
+    from .. import chrome
+
+    return chrome.tab(action, text)
 
 
 @tool(
@@ -102,10 +131,10 @@ def play_youtube(query: str) -> str:
     resp = requests.get("https://www.youtube.com/results", params={"search_query": query}, headers=_UA, timeout=15)
     ids = re.findall(r'"videoId":"([\w-]{11})"', resp.text)
     if not ids:
-        webbrowser.open(f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}")
+        _browse(f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}")
         return "Couldn't pick a video automatically, opened the search results instead."
     titles = re.findall(r'"title":\{"runs":\[\{"text":"(.*?)"\}', resp.text)
-    webbrowser.open(f"https://www.youtube.com/watch?v={ids[0]}")
+    _browse(f"https://www.youtube.com/watch?v={ids[0]}")
     return f"Playing: {titles[0] if titles else ids[0]}"
 
 

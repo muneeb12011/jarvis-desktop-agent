@@ -100,6 +100,12 @@ class Capability:
     # page/tab it started on. None = no screen scope.
     apps: tuple[str, ...] | None = None
     page_only: bool = False
+    # Scope lock (Phase 2 of the Zuvo brief, SCOPE-LOCK.md). False under a screen scope: no app launches, no
+    # window switches (taskbar, Alt+Tab, focus_window), no address outside `urls` (page hosts it may be on).
+    launch: bool = True
+    switch: bool = True
+    urls: tuple[str, ...] | None = None
+    grants: tuple[str, ...] = ()  # what your approval cards added, in order
 
     def body(self) -> dict:
         return asdict(self)
@@ -136,6 +142,31 @@ def valid(tok: Token | None, now: float | None = None) -> str:
     if tok.used >= tok.cap.max_actions:
         return "capability used up"
     return ""
+
+
+def lock_on() -> bool:
+    """JARVIS_SCOPE_LOCK=on (default) | off: off keeps only the older screen-scope checks (no taskbar, click
+    target or page address checks, no approval cards to widen, no stopping the task)."""
+    from . import config
+
+    return (config._get("JARVIS_SCOPE_LOCK", "on") or "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+SCOPE_MAX_ACTIONS = 300  # a screen-scoped task's action budget; your approval card can add more
+MORE_ACTIONS = 100
+
+
+class Mismatch(str):
+    """A scope refusal (a str, so older callers keep working) that says what would have to be added to the
+    token for the call to be inside it (`grant`, offered on an approval card) and whether the task must stop."""
+
+    grant: dict | None = None
+    stop: bool = True
+
+    def __new__(cls, text: str, grant: dict | None = None, stop: bool = True):
+        obj = super().__new__(cls, text)
+        obj.grant, obj.stop = grant, stop
+        return obj
 
 
 def spend(tok: Token) -> None:
@@ -311,26 +342,143 @@ _LAUNCHERS = {"open_url", "open_path", "download_file", "play_youtube", "vscode_
 _WINDOW_TOOLS = {"focus_window": "title", "window_action": "title", "close_app": "name", "open_app": "name"}
 
 
+def _app_key(window: str) -> str:
+    """The APP_NAMES key for 'title | exe' (or 'window:<title>' for an app Zuvo has no name for)."""
+    w = (window or "").lower()
+    for k, (exe, *names) in APP_NAMES.items():
+        if exe in w or any(n in w for n in names):
+            return k
+    for k, (exe, *_names) in APP_NAMES.items():  # a bare process name: "msedge", "WhatsApp"
+        if re.search(r"\b" + re.escape(exe.rsplit(".", 1)[0]) + r"\b", w):
+            return k
+    return ("window:" + w.split(" | ")[0][:80]) if w else ""
+
+
+# Windows' own shell surfaces: a click there opens or switches apps.
+SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+                 "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "Progman", "WorkerW", "MultitaskingViewFrame"}
+_POINT_TOOLS = {"click": (("x", "y"),), "scroll": (("x", "y"),), "drag": (("x1", "y1"), ("x2", "y2"))}
+
+
+def _points(name: str, args: dict) -> list[tuple[int, int]]:
+    """Desktop pixels a screen tool would act on, from the latest screenshot (no calibration: this only asks
+    which window is there). Points that can't be mapped are left to grounding, which refuses them."""
+    try:
+        from . import grounding
+        from .tools import screen
+
+        if name == "click_element":
+            el = next((e for e in screen.STATE["elements"] if e.id == int(args.get("id", -1))), None)
+            return [tuple(int(v) for v in el.center)] if el is not None else []
+        f = screen.STATE.get("frame")
+        if f is None or name not in _POINT_TOOLS:
+            return []
+        out = []
+        for kx, ky in _POINT_TOOLS[name]:
+            if args.get(kx) is None or args.get(ky) is None:
+                continue
+            x, y, _ = grounding.model_to_shot(args[kx], args[ky], f.scaled_size)
+            out.append(grounding.shot_to_physical(x, y, f.scaled_size, f.original_size, f.offset))
+        return out
+    except Exception:
+        return []
+
+
+def _window_at(x: int, y: int) -> tuple[str, str] | None:
+    """('title | exe', window class) of the top-level window under a desktop point; None when unknown."""
+    try:
+        from . import winapi
+
+        info = winapi.window_at(x, y)
+        if info is None:
+            return None
+        if winapi.is_jarvis(info):
+            return None  # Zuvo's own window: grounding refuses that click with its own reason
+        return f"{info.title} | {info.name}", winapi.class_name(info.hwnd)
+    except Exception:
+        return None
+
+
+def _page_host() -> str:
+    """The host in the address bar of the browser window in front ('' when it can't be read quickly)."""
+    try:
+        from pywinauto.uia_element_info import UIAElementInfo
+
+        from . import winapi
+        from .feedread import _value
+
+        win = winapi.work_window()
+        if win is None or not window_matches(f"{win.title} | {win.name}", ("chrome", "edge", "firefox", "brave", "opera")):
+            return ""
+        deadline = time.monotonic() + 0.8
+        root = UIAElementInfo(win.hwnd)
+        walker = getattr(root, "iter_descendants", None)
+        for info in (walker() if walker else root.descendants()):
+            if time.monotonic() > deadline:
+                return ""
+            try:
+                if info.control_type == "Edit" and "address" in (info.name or "").lower():
+                    url = _value(info).strip()
+                    return domain_of(url if url.lower().startswith("http") else "https://" + url) if url else ""
+            except Exception:
+                continue
+    except Exception:
+        return ""
+    return ""
+
+
+WINDOW_AT = _window_at  # tests replace these three
+PAGE_HOST = _page_host
+
+
+def _chrome_in_scope(cap: Capability) -> bool:
+    try:
+        from . import standing_prefs
+
+        return standing_prefs.chrome_only() and bool(cap.apps) and "chrome" in cap.apps
+    except Exception:
+        return False
+
+
 def _scope_check(cap: Capability, name: str, tool: Any, args: dict, read_only_tool: bool) -> str:
+    """The deterministic scope gate: run before every action (policy_engine). '' = inside the token."""
+    lock = lock_on()
     where = ", ".join(a[7:] if a.startswith("window:") else a for a in cap.apps or ()) or "this window"
     stay = f"you asked me to stay in {where}" + (" (this page)" if cap.page_only else "")
-    if name in _LAUNCHERS:
-        return f"{name.replace('_', ' ')} would open something else, and {stay}"
-    if name == "run_powershell" and not read_only_tool:
-        return f"a command could open or change other apps, and {stay}"
+
+    def no(text: str, grant: dict | None = None, stop: bool = True) -> str:
+        return Mismatch(text, grant, stop) if lock else text
+
+    # With the lock off, a screen scope still refuses launches and leaving keys (the checks from before).
+    scoped = cap.apps is not None or cap.page_only
+    launch = cap.launch and (lock or not scoped)
+    switch = cap.switch and (lock or not scoped)
+
+    if name in ("open_url", "play_youtube") and not launch and not cap.page_only and _chrome_in_scope(cap):
+        pass  # "use Chrome only": open_url opens a tab in that same Chrome (CHROME-ONLY.md), so it stays in scope
+    elif name in _LAUNCHERS and not launch:
+        return no(f"{name.replace('_', ' ')} would open something else, and {stay}", {"launch": True})
+    if name == "run_powershell" and not read_only_tool and not launch:
+        return no(f"a command could open or change other apps, and {stay}", {"launch": True})
     if name in _WINDOW_TOOLS:
         target = str(args.get(_WINDOW_TOOLS[name], ""))
-        if name == "open_app" and cap.page_only:
-            return f"opening an app (even {target or 'the same one'} again) leaves this page, and {stay}"
-        if not window_matches(target, cap.apps or ()) and not any(a in target.lower() for a in (cap.apps or ())):
-            return f"{target[:60]!r} is outside the scope: {stay}"
+        in_scope = window_matches(target, cap.apps or ()) or any(a in target.lower() for a in (cap.apps or ()))
+        if name == "open_app" and not launch and (cap.page_only or not in_scope):
+            return no(f"opening {target[:60] or 'an app'} would leave {where}, and {stay}",
+                      {"launch": True, "apps": _app_key(target) or target[:60]})
+        if scoped and not in_scope:
+            return no(f"{target[:60]!r} is outside the scope: {stay}", {"apps": _app_key(target) or target[:60], "switch": True})
+        if not cap.apps and not switch and name in ("focus_window", "open_app"):
+            return no(f"switching to {target[:60]!r} isn't allowed for this task", {"switch": True})
         return ""
     if name == "press_keys":
         from .actuator import normalize_keys
 
         combo = tuple(normalize_keys(args.get("keys") or []))
-        if combo in _LEAVE_KEYS or (cap.page_only and combo in _TAB_KEYS):
-            return f"{'+'.join(combo)} would leave {'this page' if cap.page_only else where}, and {stay}"
+        if combo in _LEAVE_KEYS and not switch:
+            return no(f"{'+'.join(combo)} would leave {where}, and {stay}", {"switch": True})
+        if cap.page_only and combo in _TAB_KEYS:
+            return no(f"{'+'.join(combo)} would leave this page, and {stay}", {"page_only": False})
     if name == "click_element" and cap.page_only:
         try:
             from .tools import screen
@@ -339,12 +487,118 @@ def _scope_check(cap: Capability, name: str, tool: Any, args: dict, read_only_to
         except Exception:
             el = None
         if el is not None and (el.control_type == "TabItem" or el.name.strip().lower() in ("new tab", "new window")):
-            return f"[{el.id}] '{el.name}' is another tab, and {stay}"
-    if getattr(tool, "ui_thread", False) and cap.apps:
+            return no(f"[{el.id}] '{el.name}' is another tab, and {stay}", {"page_only": False})
+    ui = getattr(tool, "ui_thread", False)
+    if lock and ui and (not switch or cap.apps) and name in (*_POINT_TOOLS, "click_element"):
+        for x, y in _points(name, args):
+            hit = WINDOW_AT(x, y)
+            if hit is None:
+                continue
+            win, cls = hit
+            if cls in SHELL_CLASSES and not switch:
+                return no(f"({x}, {y}) is on the Windows taskbar or Start menu, which opens or switches apps, and {stay}",
+                          {"switch": True})
+            if cap.apps and cls not in SHELL_CLASSES and not window_matches(win, cap.apps):
+                return no(f"({x}, {y}) is on {win.rsplit(' | ', 1)[0][:60]!r}, not {where}: {stay}",
+                          {"apps": _app_key(win)})
+    if ui and cap.apps:
         fg = FOREGROUND()
         if fg and not window_matches(fg, cap.apps):
-            return f"the window in front is {fg.rsplit(' | ', 1)[0][:60]!r}, not {where}: {stay}"
+            # Already outside: something switched windows. Not offered as a widening; the task stops.
+            return no(f"the window in front is {fg.rsplit(' | ', 1)[0][:60]!r}, not {where}: {stay}")
+    if lock and ui and cap.urls and name != "screenshot":
+        host = PAGE_HOST()
+        if host and not any(host == u or host.endswith("." + u) for u in cap.urls):
+            return no(f"the page is now on {host}, not {', '.join(cap.urls)}: {stay}", {"urls": host})
     return ""
+
+
+# ---------------------------------------------------------------------- widening a token (approval card only)
+
+@dataclass(frozen=True)
+class Extension:
+    """An offer to widen one token, made by the policy engine when a call falls outside it. Signed and single
+    use; `extend()` applies it only after the user pressed Allow on the card (agent._confirm). The model can
+    neither make one nor apply one: neither is a tool, and the token never enters its context."""
+
+    cap_id: str
+    grant: str  # JSON
+    nonce: str
+    expires: float
+    sig: str = ""
+
+    def body(self) -> bytes:
+        return f"ext|{self.cap_id}|{self.grant}|{self.nonce}|{self.expires:.3f}".encode()
+
+
+_spent_nonces: set[str] = set()
+
+
+def offer(tok: Token, grant: dict, ttl_s: float | None = None) -> Extension:
+    from . import config
+
+    ttl = ttl_s if ttl_s is not None else float(getattr(config, "CONFIRM_TIMEOUT_SECONDS", 120)) + 30
+    raw = Extension(tok.cap.cap_id, json.dumps(grant, sort_keys=True), secrets.token_hex(8), time.time() + ttl)
+    return Extension(raw.cap_id, raw.grant, raw.nonce, raw.expires, hmac.new(_SECRET, raw.body(), hashlib.sha256).hexdigest())
+
+
+def describe(grant: dict) -> str:
+    """What a widening allows, in plain words (shown on the card)."""
+    parts = []
+    if grant.get("apps"):
+        a = str(grant["apps"])
+        parts.append(f"work in {a[7:] if a.startswith('window:') else a} too")
+    if grant.get("launch"):
+        parts.append("open apps, files or links")
+    if grant.get("switch"):
+        parts.append("switch windows (taskbar, Alt+Tab)")
+    if grant.get("page_only") is False:
+        parts.append("use other tabs")
+    if grant.get("urls"):
+        parts.append(f"use pages on {grant['urls']}")
+    if grant.get("more"):
+        parts.append(f"take {int(grant['more'])} more actions")
+    return ", ".join(parts) or "go a little further"
+
+
+def extend(tok: Token, ext: Extension, now: float | None = None) -> Token:
+    """The widened token. Raises ValueError for a forged, reused, expired or foreign offer."""
+    now = time.time() if now is None else now
+    if not isinstance(ext, Extension) or not isinstance(tok, Token):
+        raise ValueError("not an extension")
+    good = hmac.new(_SECRET, Extension(ext.cap_id, ext.grant, ext.nonce, ext.expires).body(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(ext.sig, good):
+        raise ValueError("extension signature does not match")
+    if ext.cap_id != tok.cap.cap_id:
+        raise ValueError("extension is for another task")
+    if now > ext.expires:
+        raise ValueError("extension expired")
+    if valid(tok, now) not in ("", "capability used up"):
+        raise ValueError(valid(tok, now))
+    with _lock:
+        if ext.nonce in _spent_nonces:
+            raise ValueError("extension already used")
+        _spent_nonces.add(ext.nonce)
+    import dataclasses
+
+    g = json.loads(ext.grant)
+    c = tok.cap
+    ch: dict = {"grants": c.grants + (describe(g),)}
+    if g.get("apps") and c.apps is not None:
+        ch["apps"] = tuple(dict.fromkeys(c.apps + (str(g["apps"]),)))
+    if g.get("launch"):
+        ch["launch"] = True
+    if g.get("switch"):
+        ch["switch"] = True
+    if g.get("page_only") is False:
+        ch["page_only"] = False
+    if g.get("urls") and c.urls is not None:
+        ch["urls"] = tuple(dict.fromkeys(c.urls + (str(g["urls"]),)))
+    if g.get("more"):
+        ch["max_actions"] = c.max_actions + max(1, min(int(g["more"]), 1000))
+    new = mint(dataclasses.replace(c, **ch))
+    new.used = tok.used
+    return new
 
 
 def derive(text: str, files: list[str] | None = None, automated: bool = False, now: float | None = None,
@@ -356,8 +610,13 @@ def derive(text: str, files: list[str] | None = None, automated: bool = False, n
     if apps:
         import dataclasses
 
-        cap = dataclasses.replace(tok.cap, apps=apps, page_only=page, why=tok.cap.why + f"; stay in {', '.join(apps)}")
-        tok = mint(cap)
+        ch: dict = {"apps": apps, "page_only": page, "why": tok.cap.why + f"; stay in {', '.join(apps)}"}
+        if lock_on():
+            ch.update(launch=False, switch=False, max_actions=min(tok.cap.max_actions, SCOPE_MAX_ACTIONS))
+            host = PAGE_HOST() if page else ""
+            if host:
+                ch["urls"] = (host,)
+        tok = mint(dataclasses.replace(tok.cap, **ch))
     return tok
 
 
@@ -402,7 +661,7 @@ def check(tok: Token, tool: Any, args: dict, read_only_tool: bool) -> str:
                 return f"{v[:80]!r} is outside what this request may touch ({', '.join(p[:60] for p in cap.paths)})"
         if name in ("find_files", "search_documents", "list_dir", "code_search") and not any(isinstance(args.get(k), str) and args.get(k) for k in PATH_KEYS):
             return "this request may only look inside the file you named"
-    if cap.apps is not None or cap.page_only:
+    if cap.apps is not None or cap.page_only or not cap.launch or not cap.switch:
         why = _scope_check(cap, name, tool, args, read_only_tool)
         if why:
             return why
@@ -443,4 +702,9 @@ def public(tok: Token | None) -> dict:
         "why": c.why,
         "apps": list(c.apps) if c.apps is not None else None,
         "page_only": c.page_only,
+        "launch": c.launch,
+        "switch": c.switch,
+        "urls": list(c.urls) if c.urls is not None else None,
+        "max_actions": c.max_actions,
+        "grants": list(c.grants),
     }

@@ -485,7 +485,7 @@ def _whisper_text(model, wav_bytes: bytes) -> str:
     if forced is None and (detected not in ("en", "ur") or unsure_ur):
         pick = "ur" if probs.get("ur", 0.0) > probs.get("en", 0.0) + 0.2 else "en"
         segments, _ = run(pick)
-        text = " ".join(s.text for s in segments).strip()
+        text = " ".join(s.text for s in segments if not strict or _segment_ok(s)).strip()
     return text
 
 

@@ -54,6 +54,7 @@ KINDS = (
     "web",
     "document",
     "email",
+    "integration",
     "social",
     "tool_output",
     "model_output",
@@ -70,9 +71,11 @@ DEFAULT_TRUST = {
     "document": UNTRUSTED,
     "email": UNTRUSTED,
     "social": UNTRUSTED,
+    "integration": UNTRUSTED,  # events from connected services and feeds (events.py), whatever the service
 }
 
-_WEB = {"web_search", "read_webpage", "news_headlines", "rehearse_web_form", "daily_briefing"}
+_WEB = {"direction_lessons", "web_search", "read_webpage", "news_headlines", "rehearse_web_form", "daily_briefing"}
+_INTEGRATION = {"recent_intel_events", "knowledge_search", "research_result"}  # my_direction: own plan (trusted)
 _SOCIAL = {"read_feed", "find_leads", "enrich_lead", "lead_detail", "plan_comments", "show_comment_drafts", "list_leads", "comment_report"}
 _DOCUMENT = {"search_documents", "read_table", "meeting_notes", "check_data"}
 _LOCAL = {"list_dir", "find_files", "code_read", "code_search", "code_outline", "code_symbol", "code_map", "git_diff", "git_log"}
@@ -91,6 +94,11 @@ PERSIST_WRITES = {
     "take_note": ("content",),
     "write_file": ("content",),
     "create_routine": ("action", "name"),
+    "watch_feed": ("name", "keywords"),
+    "save_fact": ("statement", "subject"),
+    "save_application_item": ("label",),
+    "research_topic": ("topic",),
+    "watch_page": ("name", "contains"),
     "update_profile": ("about", "work", "focus"),
     "add_lead": ("note", "title"),
     "save_comments": ("items", "instruction"),
@@ -129,6 +137,8 @@ def kind_for_tool(tool: Any, args: dict | None = None) -> tuple[str, str]:
         if _SOCIALNAME.search(short) or _SOCIALNAME.search(source):
             return "social", UNTRUSTED
         return "web", UNTRUSTED
+    if name in _INTEGRATION:
+        return "integration", UNTRUSTED
     if name in _WEB:
         return "web", UNTRUSTED
     if name in _SOCIAL:

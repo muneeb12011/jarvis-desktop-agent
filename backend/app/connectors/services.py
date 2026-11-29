@@ -32,8 +32,16 @@ class Slack(Connector):
         "Install to Workspace, copy the Bot User OAuth Token (xoxb-...) here.",
         "In Slack, /invite the app into each channel you want Zuvo to read.",
     ]
-    fields = [Field("token", "Bot token", placeholder="xoxb-...")]
+    fields = [
+        Field("token", "Bot token", placeholder="xoxb-..."),
+        Field("watch_channels", "Channels to watch", secret=False, optional=True, placeholder="general, deploys"),
+    ]
     keywords = r"\b(slack|channel|#\w+)\b"
+
+    def sources(self) -> list:
+        from . import comms_watch
+
+        return comms_watch.slack_sources(self)
 
     def make_api(self, creds: dict) -> Api:
         return Api(
@@ -347,8 +355,19 @@ class GitHub(Connector):
     steps = [
         "github.com > Settings > Developer settings > Fine-grained tokens > Generate new token.",
         "Pick the repositories, give Issues and Pull requests read and write, Metadata read, then copy the token here.",
+        "To watch CI and deployments, also give Actions read and Deployments read.",
+        "Optional: list repos to watch (owner/name, comma separated). Notifications need a classic token with the "
+        "notifications scope; fine-grained tokens can't read them.",
     ]
-    fields = [Field("token", "Personal access token", placeholder="github_pat_... or ghp_...")]
+    fields = [
+        Field("token", "Personal access token", placeholder="github_pat_... or ghp_..."),
+        Field("watch_repos", "Repos to watch", secret=False, optional=True, placeholder="owner/app, owner/api"),
+    ]
+    scopes = [
+        "Read issues, pull requests, comments and notifications",
+        "Read Actions runs, job logs and deployments of the repos you picked",
+        "Open issues and comment, only after you approve each one",
+    ]
     keywords = r"\b(github|repo|repository|pull requests?|prs?|issues?|code review|reviews?|ci|actions|commits?)\b"
 
     def make_api(self, creds: dict) -> Api:
@@ -440,8 +459,39 @@ class GitHub(Connector):
             for n in items
         )
 
+    def sources(self) -> list:
+        from . import github_watch
+
+        return github_watch.sources(self)
+
+    def runs(self, repo: str, branch: str = "", status: str = "", limit: int = 10) -> str:
+        from . import github_watch
+
+        return github_watch.runs(self, _repo(repo), branch, status, limit)
+
+    def run_failure(self, repo: str, run_id: int) -> str:
+        from . import github_watch
+
+        return github_watch.run_failure(self, _repo(repo), run_id)
+
     def actions(self) -> list[Action]:
         return [
+            Action(
+                "github_runs",
+                "Recent GitHub Actions workflow runs (CI) of a repo. status: failure | success | in_progress | completed.",
+                self.runs,
+                {"repo": S, "branch": S, "status": S, "limit": INT},
+                ["repo"],
+            ),
+            Action(
+                "github_run_failure",
+                "Why a GitHub Actions run failed: the failed jobs and steps and the error lines from their logs. "
+                "Read-only. Use it to explain a failed build or deployment and suggest a fix; ask before changing code.",
+                self.run_failure,
+                {"repo": S, "run_id": INT},
+                ["repo", "run_id"],
+                external=True,
+            ),
             Action(
                 "github_my_work",
                 "The user's GitHub to-do: PRs waiting for their review, their open PRs, issues assigned to them.",
@@ -682,10 +732,22 @@ class Discord(Connector):
     category = "Chat"
     docs_url = "https://support.discord.com/hc/en-us/articles/228383668"
     steps = [
-        "In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL, and paste it here."
+        "In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL, and paste it here.",
+        "Optional, to be told about new messages: discord.com/developers > New Application > Bot > Reset Token, copy it "
+        "here, switch on Message Content Intent, invite the bot with Read Message History, and list the channel ids "
+        "(right-click a channel > Copy Channel ID).",
     ]
-    fields = [Field("webhook_url", "Webhook URL", placeholder="https://discord.com/api/webhooks/...")]
+    fields = [
+        Field("webhook_url", "Webhook URL", placeholder="https://discord.com/api/webhooks/..."),
+        Field("bot_token", "Bot token (only to watch channels)", optional=True, placeholder="from the Developer Portal > Bot"),
+        Field("watch_channels", "Channel ids to watch", secret=False, optional=True, placeholder="123456789012345678"),
+    ]
     keywords = r"\b(discord)\b"
+
+    def sources(self) -> list:
+        from . import comms_watch
+
+        return comms_watch.discord_sources(self)
 
     def make_api(self, creds: dict) -> Api:
         return Api("Discord")

@@ -148,7 +148,10 @@ def hard_facts(goal: str, history: list[dict]) -> list[str]:
 
 
 _CHANGING = CHECK_TOOLS | {"move_path", "copy_path", "rename_path", "make_folder", "code_edit", "enter_rows", "fill_form",
-                           "type_text", "click", "click_element", "press_keys", "organize_folder", "download_file"}
+                           "type_text", "click", "click_element", "press_keys", "organize_folder", "download_file",
+                           # Opening things counts too: "Done, I've opened Word" after "couldn't find winword" was a
+                           # false success the intelligence benchmark found (INTELLIGENCE-2.md).
+                           "open_app", "open_url", "open_path", "chrome_tab", "play_youtube"}
 
 
 def parse(text: str) -> dict:

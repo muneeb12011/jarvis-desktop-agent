@@ -537,6 +537,68 @@ def _is_zuvo(info) -> bool:
         return False
 
 
+# ------------------------------------------------------------------ the HUD steps aside
+#
+# The HUD floats on top, bottom right, and is hidden from screenshots (content protection), so the model sees the
+# app under it and picks a point there. On the PC that was LinkedIn's Send button: every click on it was refused as
+# "on Zuvo's own window" and Zuvo started clicking around. Now the HUD moves to another corner of the screen first
+# (or minimizes, when it is too big to fit anywhere else), and goes back when the task ends. JARVIS_HUD_DODGE=off.
+
+HUD_MOVED: dict = {}  # hwnd -> (left, top) it had before it stepped aside
+
+
+def dodge_on() -> bool:
+    return os.environ.get("JARVIS_HUD_DODGE", "on").lower() != "off"
+
+
+def aside_spot(rect: tuple, point: tuple, area: tuple, margin: int = 16) -> tuple[int, int] | None:
+    """Where to put a window of `rect`'s size inside `area` so it no longer covers `point`: the corner farthest
+    from the point. None when no corner works (the window is too big)."""
+    left, top, right, bottom = (int(v) for v in rect)
+    w, h = right - left, bottom - top
+    al, at, ar, ab = (int(v) for v in area)
+    px, py = point
+    spots = [(al + margin, at + margin), (ar - w - margin, at + margin), (al + margin, ab - h - margin),
+             (ar - w - margin, ab - h - margin)]
+    good = [(sx, sy) for sx, sy in spots
+            if sx >= al and sy >= at and sx + w <= ar and sy + h <= ab and not (sx <= px < sx + w and sy <= py < sy + h)]
+    if not good:
+        return None
+    return max(good, key=lambda s: (s[0] + w / 2 - px) ** 2 + (s[1] + h / 2 - py) ** 2)
+
+
+def step_aside(info, x: float, y: float) -> bool:
+    """Move the HUD window off the point (or minimize it). True when it moved."""
+    from . import winapi
+
+    try:
+        area = winapi.work_area_at(int(x), int(y)) or tuple(desktop().bounds)
+        spot = aside_spot(info.rect, (x, y), area)
+        hwnd = int(info.hwnd)
+        HUD_MOVED.setdefault(hwnd, (int(info.rect[0]), int(info.rect[1])))
+        ok = winapi.move_window(hwnd, *spot) if spot else winapi.minimize_quietly(hwnd)
+        if ok:
+            logger.info("HUD stepped aside from (%d,%d) to %s", int(x), int(y), spot or "minimized")
+            time.sleep(0.15)  # let the window manager move it before looking again
+        return bool(ok)
+    except Exception:
+        logger.debug("HUD step-aside failed", exc_info=True)
+        return False
+
+
+def hud_home() -> None:
+    """After the task: put the HUD back where it was."""
+    from . import winapi
+
+    for hwnd, (left, top) in list(HUD_MOVED.items()):
+        try:
+            winapi.unminimize_quietly(hwnd)
+            winapi.move_window(hwnd, left, top)
+        except Exception:
+            pass
+        HUD_MOVED.pop(hwnd, None)
+
+
 def check_point(x: float, y: float, target: Target | None = None, d: Desktop | None = None) -> str:
     """Is a desktop point clickable for this task? '' = yes, else the reason (for actuator and resolve)."""
     d = d or desktop()
@@ -547,6 +609,8 @@ def check_point(x: float, y: float, target: Target | None = None, d: Desktop | N
             f"{d.describe()})."
         )
     under = _window_at(int(x), int(y))
+    if under is not None and _is_zuvo(under) and dodge_on() and step_aside(under, x, y):
+        under = _window_at(int(x), int(y))  # the HUD moved away from the point: see what is really there
     if under is not None and _is_zuvo(under):
         return f"({int(x)},{int(y)}) is on Zuvo's own window, not the app. Move the HUD or take a new screenshot."
     if target is None or not window_check_on():

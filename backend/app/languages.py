@@ -56,10 +56,17 @@ def split_by_script(text: str) -> list[tuple[str, str]]:
 
 def rules(spoken: bool) -> str:
     """The language instruction for the system prompt. Empty when only English is in use and nothing needs saying."""
+    from . import standing_prefs
+
+    pure = (" Write only the reply itself: never your private reasoning, plans or notes, and never words in "
+            "another language or script (no Chinese, Hindi or other scripts).")
+    if standing_prefs.english_only():
+        return ("LANGUAGE: The user asked you to talk in English. Reply only in English, even when they write or "
+                "speak Urdu or Roman Urdu." + pure + "\n\n")
     if config.LANGUAGE == "en":
         return (
             "LANGUAGE: If the user speaks or writes Urdu (in Urdu script or in Roman letters), answer in Urdu the "
-            "same way, keeping English for technical words, app and file names.\n\n"
+            "same way, keeping English for technical words, app and file names." + pure + "\n\n"
         )
     where = (
         "Your reply is read aloud by an Urdu voice, so write every Urdu word in Urdu script, never in Roman letters."
@@ -72,5 +79,5 @@ def rules(spoken: bool) -> str:
         "they just used: Urdu when they speak Urdu, English when they speak English, a natural mix when they mix."
         f"{only} {where} Keep English for technical words, app and file names, numbers and anything they said in "
         "English, the way a friendly Pakistani colleague talks: 'ہاں جی، ہو گیا۔ Chrome کھل گیا ہے۔' File names, "
-        "paths, commands and tool arguments are always exact and never translated.\n\n"
+        "paths, commands and tool arguments are always exact and never translated." + pure + "\n\n"
     )

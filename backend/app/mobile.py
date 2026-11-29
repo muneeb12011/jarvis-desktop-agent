@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html
 import ipaddress
 import json
 import logging
@@ -498,9 +499,23 @@ class GatewayGuard:
         if (kind == "websocket" or method not in ("GET", "HEAD")) and not same_origin(headers.get("origin"), host):
             logger.warning("Phone port: refused origin %r.", headers.get("origin", "")[:80])
             return await _refuse(kind, send, 403, b"Wrong origin")
+        path = scope.get("path", "")
+        if (scope.get("scheme") in ("http", "ws") and peer not in ("127.0.0.1", "::1") and GATEWAY.tls_running
+                and path not in ("/zuvo-ca.crt", "/trust")):
+            # Plain http from the Wi-Fi: only a pointer to the https address (nothing private goes over it).
+            if kind == "http" and method in ("GET", "HEAD"):
+                name, _ = _split_host(host)
+                target = f"https://{'[' + name + ']' if ':' in name else name}:{GATEWAY.tls_port}{path}"
+                if scope.get("query_string"):
+                    target += "?" + scope["query_string"].decode("latin-1")
+                await send({"type": "http.response.start", "status": 308,
+                            "headers": [(b"location", target.encode("latin-1", "ignore")), (b"content-length", b"0"),
+                                        (b"cache-control", b"no-store")]})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            return await _refuse(kind, send, 403, b"Use the secure (https) address shown on the PC.")
         ip = client_ip(scope.get("client"), headers)
         scope.setdefault("state", {})["phone_ip"] = ip
-        path = scope.get("path", "")
         if (path.startswith("/api/") or path == "/ws") and LOCKOUT.blocked(ip):
             return await _refuse(kind, send, 429, b"Too many failed attempts. Try again in a few minutes.")
         if kind == "websocket":
@@ -722,9 +737,12 @@ class Observer:
             item["at"] = time.time()
             if item["text"]:
                 self.feed.append(item)
-        if kind == "reminder" and ev.get("text"):
-            title = {"job": "Zuvo finished", "notify": "Zuvo", "timer": "Timer"}.get(str(ev.get("kind")), "Reminder")
-            notify_all({"title": title, "body": str(ev["text"])[:400], "kind": "reminder", "tag": f"r-{time.time():.0f}"})
+        if kind == "reminder" and ev.get("text") and not (ev.get("kind") == "intel" and ev.get("phone") is False):
+            title = {"job": "Zuvo finished", "notify": "Zuvo", "timer": "Timer", "intel": f"{config.ASSISTANT_NAME} alert"}.get(
+                str(ev.get("kind")), "Reminder")
+            tag = f"intel-{ev['event_id']}" if ev.get("kind") == "intel" and ev.get("event_id") else f"r-{time.time():.0f}"
+            notify_all({"title": title, "body": str(ev["text"])[:400], "kind": "reminder", "tag": str(tag)[:80]},
+                       urgency="high" if int(ev.get("priority") or 0) >= 3 else "normal")
         elif kind == "reply" and ev.get("text"):
             self._on_reply(ev)
 
@@ -952,6 +970,54 @@ def index() -> Response:
     return FileResponse(WEB_DIR / "index.html", media_type="text/html", headers={"cache-control": "no-cache"})
 
 
+@mobile_app.get("/zuvo-ca.crt")
+def ca_certificate() -> Response:
+    """This PC's own certificate authority (public: it holds no secret). Installing it on the phone turns the
+    browser's one-time warning into a normal lock. Check its fingerprint against Settings > Phone on the PC."""
+    if not GATEWAY.tls_running:
+        raise HTTPException(404)
+    from . import phone_tls
+
+    return Response(phone_tls.ca_der(), media_type="application/x-x509-ca-cert",
+                    headers={"content-disposition": 'attachment; filename="zuvo-ca.crt"', "cache-control": "no-cache"})
+
+
+_TRUST_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Trust this PC's Zuvo link</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:20px;background:#0d1117;color:#e6edf3}
+main{max-width:520px;margin:auto}h1{font-size:22px}a.btn{display:block;text-align:center;background:#2f81f7;color:#fff;
+padding:14px;border-radius:10px;text-decoration:none;font-weight:600;margin:14px 0}ol li{margin:8px 0}
+code{word-break:break-all;background:#161b22;padding:2px 5px;border-radius:5px;font-size:13px}.n{color:#9da7b3;font-size:14px}
+</style></head><body><main><h1>Make the Zuvo link trusted (once)</h1>
+<p>Your phone warns about the Zuvo link because the address is your own PC, and a public certificate company can't
+vouch for a home address. Zuvo made its own certificate for this PC only. Install it once and the warning is gone.</p>
+<a class="btn" href="/zuvo-ca.crt" download="zuvo-ca.crt">1. Download the certificate</a>
+<p><b>2. Install it</b> (Android):</p><ol>
+<li>Open <b>Settings</b> and search for <b>"CA certificate"</b> (usually Security &gt; More security settings &gt;
+Encryption &amp; credentials &gt; Install a certificate &gt; <b>CA certificate</b>).</li>
+<li>Tap <b>Install anyway</b>, unlock the phone, and pick <b>zuvo-ca.crt</b> from Downloads.</li></ol>
+<p><b>iPhone:</b> open the downloaded profile in Settings &gt; Profile Downloaded &gt; Install, then Settings &gt; General
+&gt; About &gt; Certificate Trust Settings &gt; turn on "Zuvo phone link".</p>
+<a class="btn" href="__HTTPS__">3. Open Zuvo securely</a>
+<p class="n">Check it's yours: the certificate's SHA-256 fingerprint must match the one on your PC (Settings &gt; Phone):<br>
+<code>__FP__</code></p>
+<p class="n">It can only vouch for addresses on your own network (192.168.x, 10.x and the like), never for other websites.
+Nothing private is sent over this page.</p></main></body></html>"""
+
+
+@mobile_app.get("/trust")
+def trust_page(request: Request) -> Response:
+    """How to make the phone trust this PC's own certificate (public; served on plain http too)."""
+    if not GATEWAY.tls_running:
+        raise HTTPException(404)
+    from . import phone_tls
+
+    host = (request.headers.get("host") or "").split(":")[0].strip("[]")
+    target = f"https://{host}:{GATEWAY.tls_port}/" if host else "/"
+    page = _TRUST_PAGE.replace("__HTTPS__", html.escape(target, quote=True)).replace("__FP__", html.escape(phone_tls.fingerprint()))
+    return Response(page, media_type="text/html", headers={"cache-control": "no-cache"})
+
+
 @mobile_app.get("/{name}")
 def static_file(name: str) -> Response:
     if name not in STATIC or not (WEB_DIR / name).is_file():
@@ -965,7 +1031,7 @@ def static_file(name: str) -> Response:
 @mobile_app.get("/api/info")
 def api_info() -> dict:
     """Before pairing: just enough for the pairing screen."""
-    return {"name": config.ASSISTANT_NAME, "pairing": PAIRER.is_open()}
+    return {"name": config.ASSISTANT_NAME, "pairing": PAIRER.is_open(), "own_cert": GATEWAY.tls_running}
 
 
 @mobile_app.post("/api/pair")
@@ -1304,6 +1370,10 @@ async def handle(client: PhoneClient, dev: dict, msg: dict) -> None:
         await client.send_json({"type": "pong", "busy": bool(m.agent and m.agent.busy)})
     elif kind == "snapshot":
         await client.send_json(snapshot(dev))
+    elif kind == "intel":  # the Alerts card: events, suggestions to approve or reject, snooze and rules
+        from . import intel_api
+
+        await client.send_json(await asyncio.to_thread(intel_api.phone, msg, f"Phone ({client.name})"))
 
 
 async def acknowledge_urgent(uid: str, dev: dict) -> bool:
@@ -1377,7 +1447,7 @@ def _ensure_observer() -> None:
 class _QuietServer:
     """uvicorn's Server, minus its signal handling: Ctrl+C belongs to the main server."""
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, ssl_files: tuple | None = None) -> None:
         import uvicorn
 
         class Server(uvicorn.Server):
@@ -1388,7 +1458,8 @@ class _QuietServer:
                 return contextlib.nullcontext()
 
         self.server = Server(
-            uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", ws_ping_interval=20, ws_ping_timeout=30)
+            uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", ws_ping_interval=20, ws_ping_timeout=30,
+                           **({"ssl_certfile": str(ssl_files[0]), "ssl_keyfile": str(ssl_files[1])} if ssl_files else {}))
         )
 
 
@@ -1399,10 +1470,73 @@ class Gateway:
         self.error = ""
         self.host = ""
         self.port = config.MOBILE_PORT
+        self._tls_server = None
+        self._tls_task: asyncio.Task | None = None
+        self.tls_port = 0  # set while HTTPS on the Wi-Fi is up
+        self.tls_ips: set[str] = set()
+        self.tls_error = ""
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    @property
+    def tls_running(self) -> bool:
+        return self._tls_task is not None and not self._tls_task.done() and bool(self.tls_port)
+
+    def _bind(self, host: str, port: int) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            sock.close()
+            raise
+        sock.set_inheritable(True)
+        return sock
+
+    async def _start_tls(self) -> None:
+        """HTTPS on the Wi-Fi next to the plain port (which then only redirects). A failure leaves plain http on."""
+        if not config.MOBILE_TLS or config.MOBILE_BIND == "local":
+            return
+        from . import phone_tls
+
+        try:
+            ips = await asyncio.to_thread(lambda: [a["ip"] for a in lan_addresses()])
+            files = await asyncio.to_thread(phone_tls.server_files, ips)
+            sock = self._bind(self.host, config.MOBILE_TLS_PORT)
+        except Exception as e:
+            self.tls_error = f"Port {config.MOBILE_TLS_PORT} is in use (set JARVIS_MOBILE_TLS_PORT)." if getattr(e, "errno", 0) in (98, 48, 10048) else str(e)[:200]
+            logger.warning("Phone app: HTTPS on the Wi-Fi isn't available: %s", self.tls_error)
+            return
+        self.tls_ips = set(ips)
+        self._tls_server = _QuietServer(mobile_app, files).server
+        self._tls_task = tasks.spawn(self._run(self._tls_server, sock), name="phone-gateway-tls")
+        for _ in range(50):
+            if getattr(self._tls_server, "started", False) or self._tls_task.done():
+                break
+            await asyncio.sleep(0.05)
+        if not self._tls_task.done():
+            self.tls_port = config.MOBILE_TLS_PORT
+            self.tls_error = ""
+
+    def refresh_cert(self) -> None:
+        """The PC got a new Wi-Fi address: issue a certificate that covers it (new connections use it at once)."""
+        if not self.tls_running or self._tls_server is None:
+            return
+        ips = {a["ip"] for a in lan_addresses()}
+        if ips <= self.tls_ips:
+            return
+        from . import phone_tls
+
+        cert, key = phone_tls.server_files(sorted(ips | self.tls_ips))
+        ctx = getattr(self._tls_server.config, "ssl", None)
+        if ctx is not None:
+            ctx.load_cert_chain(str(cert), str(key))
+            self.tls_ips |= ips
 
     async def start(self) -> bool:
         if self.running:
@@ -1428,6 +1562,8 @@ class Gateway:
             if getattr(self._server, "started", False) or not self.running:
                 break
             await asyncio.sleep(0.05)
+        if self.running:
+            await self._start_tls()
         _ensure_observer()
         with contextlib.suppress(Exception):
             from .platform_utils import keep_awake
@@ -1455,15 +1591,17 @@ class Gateway:
         CLIENTS.clear()
         with contextlib.suppress(Exception):
             _main().hub.clients.discard(OBSERVER)
-        if self._server is not None:
-            self._server.should_exit = True
-        if self._task is not None:
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(self._task), timeout=5)
-            if not self._task.done():
-                self._task.cancel()
-        self._server = None
-        self._task = None
+        for server, task in ((self._server, self._task), (self._tls_server, self._tls_task)):
+            if server is not None:
+                server.should_exit = True
+            if task is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                if not task.done():
+                    task.cancel()
+        self._server = self._tls_server = None
+        self._task = self._tls_task = None
+        self.tls_port = 0
         with contextlib.suppress(Exception):
             from .platform_utils import keep_awake
 
@@ -1543,36 +1681,74 @@ def enable_tailscale_https() -> tuple[bool, str]:
     return False, (out.strip().splitlines()[-1] if out.strip() else "Tailscale didn't answer.")[:200] + hint
 
 
+_VIRTUAL_IFACE = re.compile(r"vethernet|wsl|hyper-?v|virtualbox|vbox|vmware|vmnet|docker|default switch|loopback|"
+                            r"npcap|bluetooth|tap-|tun|zerotier|hamachi|radmin|vpn", re.I)
+_TS_NET = ipaddress.ip_network("100.64.0.0/10")
+_DOCKERISH = ipaddress.ip_network("172.16.0.0/12")
+
+
+def _default_route_ip() -> str:
+    """The address this PC uses to reach the internet: the Wi-Fi or Ethernet the phone is on, almost always."""
+    with contextlib.suppress(OSError):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.0.2.1", 9))  # no packet is sent: this only picks the outgoing interface
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    return ""
+
+
+def pick_lan(found: list[dict], route_ip: str = "") -> list[dict]:
+    """Only addresses a phone on the same Wi-Fi can really reach. On the PC the pairing offered 172.x too: that was
+    a virtual adapter (WSL, Hyper-V, Docker), and only 192.168.x worked. Virtual adapters are dropped, 172.16-31.x
+    is dropped when there is a 192.168.x or 10.x address, and the internet-facing address comes first."""
+    out = []
+    for a in found:
+        if a["kind"] != "lan":
+            out.append(a)
+            continue
+        if _VIRTUAL_IFACE.search(a.get("iface") or "") and a["ip"] != route_ip:
+            continue
+        out.append(a)
+    lan = [a for a in out if a["kind"] == "lan"]
+    if any(ipaddress.ip_address(a["ip"]) not in _DOCKERISH for a in lan):
+        out = [a for a in out if a["kind"] != "lan" or ipaddress.ip_address(a["ip"]) not in _DOCKERISH
+               or a["ip"] == route_ip]
+    out.sort(key=lambda a: (a["kind"] != "lan", a["ip"] != route_ip, not a["ip"].startswith("192.168."), a["ip"]))
+    return out
+
+
 def lan_addresses() -> list[dict]:
-    """This PC's addresses a phone could use: Wi-Fi/Ethernet first, then Tailscale's 100.x."""
+    """This PC's addresses a phone could use: the Wi-Fi/Ethernet one first, then Tailscale's 100.x."""
     out: list[dict] = []
     seen: set[str] = set()
     try:
         import psutil
 
+        stats = psutil.net_if_stats()
         for ifname, addrs in psutil.net_if_addrs().items():
+            st = stats.get(ifname)
+            if st is not None and not st.isup:
+                continue
             for a in addrs:
                 if a.family != socket.AF_INET or a.address in seen:
                     continue
                 ip = ipaddress.ip_address(a.address)
                 if ip.is_loopback or ip.is_link_local:
                     continue
-                kind = "tailscale" if ip in ipaddress.ip_network("100.64.0.0/10") else ("lan" if ip.is_private else "")
+                kind = "tailscale" if ip in _TS_NET else ("lan" if ip.is_private else "")
                 if kind:
                     seen.add(a.address)
                     out.append({"ip": a.address, "kind": kind, "iface": ifname})
     except Exception:
         pass
-    if not any(a["kind"] == "lan" for a in out):
-        with contextlib.suppress(OSError):
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("192.0.2.1", 9))  # no packet is sent: this only picks the outgoing interface
-            ip = s.getsockname()[0]
-            s.close()
-            if ip not in seen and not ip.startswith("127."):
-                out.insert(0, {"ip": ip, "kind": "lan", "iface": ""})
-    out.sort(key=lambda a: (a["kind"] != "lan", a["ip"]))
-    return out
+    route = _default_route_ip()
+    if route and route not in seen and not ipaddress.ip_address(route) in _TS_NET:
+        out.insert(0, {"ip": route, "kind": "lan", "iface": ""})
+    return pick_lan(out, route)
 
 
 def addresses() -> dict:
@@ -1584,9 +1760,21 @@ def addresses() -> dict:
     elif ts.get("dns") and ts.get("serving"):
         secure = f"https://{ts['dns']}"
     local_only = config.MOBILE_BIND == "local"
-    lan = [] if local_only else [f"http://{a['ip']}:{port}" for a in lan_addresses() if a["kind"] == "lan"]
-    tail = [] if local_only else [f"http://{a['ip']}:{port}" for a in lan_addresses() if a["kind"] == "tailscale"]
-    return {"secure": secure, "lan": lan, "tailscale_ip": tail, "tailscale": ts}
+    scheme, port = ("https", GATEWAY.tls_port) if GATEWAY.tls_running else ("http", port)
+    lan = [] if local_only else [f"{scheme}://{a['ip']}:{port}" for a in lan_addresses() if a["kind"] == "lan"]
+    tail = [] if local_only else [f"{scheme}://{a['ip']}:{port}" for a in lan_addresses() if a["kind"] == "tailscale"]
+    return {"secure": secure, "lan": lan, "tailscale_ip": tail, "tailscale": ts, "lan_https": GATEWAY.tls_running}
+
+
+def tls_status() -> dict:
+    """What the PC shows about HTTPS on the Wi-Fi: on/off, why not, and the fingerprint to check on the phone."""
+    out = {"on": GATEWAY.tls_running, "port": GATEWAY.tls_port, "error": GATEWAY.tls_error, "fingerprint": ""}
+    if GATEWAY.tls_running:
+        with contextlib.suppress(Exception):
+            from . import phone_tls
+
+            out["fingerprint"] = phone_tls.fingerprint()
+    return out
 
 
 def status() -> dict:
@@ -1601,6 +1789,7 @@ def status() -> dict:
         "push": webpush.available(),
         "devices": [public_device(d) for d in sorted(STORE.devices, key=lambda d: -float(d.get("last_seen") or 0))],
         "addresses": addresses(),
+        "tls": tls_status(),
         "pairing": _pairing_public(),
     }
 
@@ -1658,6 +1847,8 @@ async def admin_pair(request: Request, x_jarvis_token: str | None = Header(defau
         body = await request.json()
     except ValueError:
         body = {}
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(GATEWAY.refresh_cert)
     addr = await asyncio.to_thread(addresses)
     wanted = str((body or {}).get("base", "")).rstrip("/")
     choices = ([addr["secure"]] if addr["secure"] else []) + addr["lan"] + addr["tailscale_ip"]
@@ -1667,7 +1858,16 @@ async def admin_pair(request: Request, x_jarvis_token: str | None = Header(defau
     from . import qr
 
     link = f"{base}/#pair={p.code}"
+    trust_url, trust_qr = "", ""
+    if base.startswith("https://") and base not in (addr["secure"],) and GATEWAY.tls_running:
+        # Its own certificate: the phone warns ("not private") until it trusts it. A second QR opens the page that
+        # installs it (over plain http, which only serves this page and the certificate).
+        host = base.split("://", 1)[1].rsplit(":", 1)[0]
+        trust_url = f"http://{host}:{config.MOBILE_PORT}/trust"
+        trust_qr = qr.svg(trust_url, "M")
     return {
+        "trust_url": trust_url,
+        "trust_qr": trust_qr,
         "url": link,
         "base": base,
         "choices": choices,
@@ -1675,6 +1875,8 @@ async def admin_pair(request: Request, x_jarvis_token: str | None = Header(defau
         "expires": p.expires,
         "qr": qr.svg(link, "M"),
         "secure": base.startswith("https://"),
+        "own_cert": base.startswith("https://") and base not in (addr["secure"],),
+        "fingerprint": (await asyncio.to_thread(tls_status))["fingerprint"] if base.startswith("https://") else "",
     }
 
 

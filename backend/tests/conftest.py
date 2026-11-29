@@ -58,3 +58,40 @@ def _private_provenance_registry(tmp_path_factory, monkeypatch):
 
     own = tmp_path_factory.mktemp("provenance")
     monkeypatch.setattr(provenance, "_reg_path", lambda: own / "provenance.db")
+
+
+@pytest.fixture(autouse=True)
+def _private_contract_and_replay_files(tmp_path_factory, monkeypatch):
+    """Sent-message keys (contracts.py) and the replay event log (replay.py) stay out of the real data folder."""
+    from app import contracts
+
+    own = tmp_path_factory.mktemp("contracts")
+    monkeypatch.setattr(contracts, "_keys_path", lambda: own / "sent_keys.json")
+    try:
+        from app import replay
+
+        monkeypatch.setattr(replay, "_db_path", lambda: own / "replay.db")
+        replay._reset_for_tests()
+    except ImportError:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _standing_prefs(tmp_path_factory, monkeypatch):
+    """Standing preferences (standing_prefs.py) go to a throwaway file. Older tests were written for "any browser";
+    test_chrome_only.py turns Chrome-only on itself."""
+    from app import standing_prefs
+
+    monkeypatch.setattr(standing_prefs, "FILE", tmp_path_factory.mktemp("prefs") / "standing_prefs.json")
+    monkeypatch.setenv("JARVIS_BROWSER", "any")
+
+
+@pytest.fixture(autouse=True)
+def _private_contacted_list(tmp_path_factory, monkeypatch):
+    """Who was messaged (recipients.py) never comes from, or goes to, the real contacted.json."""
+    from app import recipients
+
+    monkeypatch.setattr(recipients, "FILE", tmp_path_factory.mktemp("contacted") / "contacted.json")
+    monkeypatch.setattr(recipients, "STATE", recipients._State())
+    # On Windows the real read looks at whatever chat is on the screen right now: tests never read the screen.
+    monkeypatch.setattr(recipients, "READ", lambda: recipients.Chat())

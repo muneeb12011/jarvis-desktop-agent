@@ -48,8 +48,10 @@ CORE = {
 }
 
 CORE |= {"update_profile"}
+CORE |= {"chrome_tab", "focus_window", "list_windows"}  # follow-ups in the window already open (INTELLIGENCE-2.md)
 CORE |= {"alert_phone"}  # Zuvo can always reach the user on their phone
 CORE |= {"powershell_help"}  # tiny schema; keeps shell commands right first time
+CORE |= {"knowledge_search", "my_direction", "direction_lessons", "open_lesson"}  # what the user's sources said, with source and date (knowstore.py)
 CORE |= {"run_skill"}  # skills replay in seconds; the model must always be able to reach them
 CORE |= {"about_me", "undo_last", "undo_last_request", "remember_about", "recall_about", "add_commitment", "list_commitments"}
 
@@ -92,6 +94,11 @@ BUILTIN_GROUPS = {
     "people": ["complete_commitment", "list_people", "forget_about"],
     "headsup": ["headsup", "recent_headsups", "read_window_text"],
     "leads": [
+        "application_kit",
+        "save_application_item",
+        "attach_file",
+        "people_on_page",
+        "open_chat_with",
         "set_lead_profile",
         "find_leads",
         "list_leads",
@@ -117,6 +124,8 @@ BUILTIN_GROUPS = {
     "screen_recall": ["screen_recall_search", "screen_recall_at"],
     "security": ["security_check", "verify_action_log", "lock_jarvis"],
     "proof": ["rehearse_web_form", "list_proofs"],
+    "intel": ["watch_feed", "watch_page", "list_watches", "unwatch", "recent_intel_events"],
+    "knowledge": ["research_topic", "research_result", "save_fact", "direction_task"],
     "meeting": [
         "start_meeting",
         "stop_meeting",
@@ -129,6 +138,9 @@ BUILTIN_GROUPS = {
 _NAME_TO_GROUP = {name: g for g, names in BUILTIN_GROUPS.items() for name in names}
 
 GROUP_HELP = {
+    "knowledge": "research a question in the background with cited sources, read research results, keep a fact from a page with its link",
+    "intel": "watch RSS/Atom feeds and web pages (docs, changelogs, prices) in the background, list/stop watches, "
+    "and read recent events from watched sources (GitHub, feeds, pages)",
     "proof": "rehearse a web form in a throwaway browser (nothing is sent until the user approves the proof card), list proof cards waiting for approval",
     "security": "security self-test, check the tamper-evident action log, lock Zuvo so nothing can change",
     "code": "understand and work on the user's own code projects: index a project folder, overview, map of a big repo and its areas, search the source, find where a function is defined and used, outline a file, read numbered lines, make exact edits (diff, approval, undo), open in VS Code, start a new project",
@@ -154,6 +166,10 @@ GROUP_HELP = {
 
 # Cheap keyword routing so common requests don't need an extra round trip.
 _KEYWORDS: list[tuple[str, str]] = [
+    (r"\b(direction|my plan|what should i (do|learn|study)|career|stuck|research\w*|find out (about|what|whether|if|how)|look (in)?to|dig into|sources?|cite|citations?|keep (this|that) fact|save (this|that) fact)\b", "knowledge"),
+    (r"\b(rss|atom|feeds?|watch (this|that|the)( \w+)? (page|site|feed|blog|docs?)|monitor (this|that|the|a)|"
+     r"keep an eye on|tell me (when|if) .{0,40}(changes?|posts?|publish|in stock)|changelog|watch(es|ing)? list|"
+     r"what('?s| is) new (on|in|from)|events?|alerts?|notifications?)\b", "intel"),
     (r"\b(web ?form|contact form|sign ?up form|submit (the|this|a) form|fill (in |out )?(the |this |a )?(web|online|contact|sign ?up|order|booking|registration) ?form|rehears\w*|dry ?run|proofs?|receipts?)\b", "proof"),
     (r"\b(security|secure|lock (yourself|zuvo|jarvis|down)|lockdown|action log|audit|hacked|stolen)\b", "security"),
     (
@@ -227,6 +243,8 @@ _KEYWORDS: list[tuple[str, str]] = [
     ),
     # Social sites and "comment on posts": the batch-comment tools, scrolling, and reading page text without vision.
     (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|comment(s|ing)? on|posts?)\b", "leads"),
+    (r"\b(connections?|recruiters?|founders?|outreach|my network|hiring managers?)\b", "leads"),
+    (r"\b(cv|resumes?|résumé|portfolio|apply(ing)? (for|to|on)|applications?|easy apply|upload (my|the|a) (file|cv|resume)|clients?|freelanc\w*|gigs?|proposals?|jobs?)\b", "leads"),
     (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|posts?|comment(s|ing)? on)\b", "screen_extra"),
     (r"\b(facebook|fb|instagram|insta|linkedin|twitter|reddit|feed|posts?|comment(s|ing)? on)\b", "headsup"),
     (

@@ -34,7 +34,47 @@ const traceUi = {
   mode: "on",
   status: null as Record<string, any> | null,
   exported: "",
+  replayNote: "",
 };
+
+// Phase 4 (REPLAY.md): re-run a recorded request against stubs, promote it to a regression test, or download a
+// redacted bundle. HTTP endpoints /api/replay/{id}/run|promote|bundle (main.py).
+async function traceReplayApi(path: string, post = false, body: Record<string, unknown> = {}): Promise<Response> {
+  return fetch(cfg.backend + path, {
+    method: post ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", "X-Jarvis-Token": cfg.token },
+    body: post ? JSON.stringify(body) : undefined,
+  });
+}
+
+async function traceReplayAct(act: string, id: string) {
+  traceUi.replayNote = act === "rerun" ? "Re-running with stubs (nothing on your screen is touched)…" : act === "promote" ? "Saving as a regression test…" : "Making the bundle…";
+  renderTraceSheet();
+  try {
+    if (act === "bundle") {
+      const res = await traceReplayApi(`/api/replay/${id}/bundle`);
+      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { detail?: string }).detail || `Error ${res.status}`);
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `zuvo-replay-${id.slice(0, 8)}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      traceUi.replayNote = "Bundle downloaded (secrets, e-mails and numbers are masked).";
+    } else {
+      const res = await traceReplayApi(`/api/replay/${id}/${act === "rerun" ? "run" : "promote"}`, true, act === "promote" ? { name: traceUi.detail?.trace.title || "" } : {});
+      const r = (await res.json().catch(() => ({}))) as Record<string, any>;
+      if (!res.ok) throw new Error(r.detail || `Error ${res.status}`);
+      if (act === "promote") traceUi.replayNote = `Saved as regression test "${r.name}". It runs with the other tests from now on.`;
+      else if (!r.ok) traceUi.replayNote = `Couldn't re-run: ${r.error || "unknown problem"}`;
+      else traceUi.replayNote = r.same ? `Same result: ${r.tools} tool steps and ${r.decisions} safety decisions match the recording.`
+        : `Different: ${(r.diffs || []).length} difference(s), first: ${JSON.stringify((r.diffs || [])[0] || r.missing).slice(0, 220)}`;
+    }
+  } catch (e) {
+    traceUi.replayNote = `Didn't work: ${(e as Error).message}`;
+  }
+  renderTraceSheet();
+}
 
 const TRACE_KIND_LABEL: Record<string, string> = {
   request: "Request", stt: "Speech to text", plan: "Plan", model: "Think", model_attempt: "Model call", tool: "Tool",
@@ -161,6 +201,7 @@ function traceRequestList() {
 }
 
 function traceOpen(id: string) {
+  traceUi.replayNote = "";
   traceStopReplay();
   traceUi.step = -1;
   traceUi.exported = "";
@@ -202,6 +243,8 @@ function traceClick(e: Event) {
     traceUi.exported = "Exporting…";
     send({ type: "action", name: "trace_export", args: { trace_id: traceUi.detail.trace.trace_id } });
     renderTraceSheet();
+  } else if ((act === "rerun" || act === "promote" || act === "bundle") && traceUi.detail) {
+    void traceReplayAct(act, traceUi.detail.trace.trace_id);
   } else if (act === "ack") {
     send({ type: "action", name: "trace_alerts_ack", args: {} });
     traceUi.alerts = traceUi.alerts.map((a) => ({ ...a, acked: true }));
@@ -327,7 +370,8 @@ ${rows.length ? `<ul class="trace-list">${rows.map((t) => `<li><button type="but
 <button type="button" data-act="play" aria-pressed="${!!traceUi.playing}">${traceUi.playing ? "Pause" : "Replay"}</button>
 <button type="button" data-act="next" ${traceUi.step >= visible.length - 1 ? "disabled" : ""}>Next step</button>
 <button type="button" data-act="export">Export JSON</button><button type="button" data-act="refresh">Refresh</button></div>
-${traceUi.exported ? `<p class="trace-meta">${traceEsc(traceUi.exported)}</p>` : ""}
+<div class="trace-bar"><button type="button" data-act="rerun">Re-run with stubs</button><button type="button" data-act="promote">Promote to regression test</button><button type="button" data-act="bundle">Export bundle</button></div>
+${traceUi.exported ? `<p class="trace-meta">${traceEsc(traceUi.exported)}</p>` : ""}${traceUi.replayNote ? `<p class="trace-meta" id="traceReplayNote">${traceEsc(traceUi.replayNote)}</p>` : ""}
 <h3 style="margin:4px 0;font-size:14px;overflow-wrap:anywhere">${traceEsc(t.title || "(untitled)")} <span class="trace-badge ${traceEsc(t.outcome)}">${traceEsc(t.outcome)}</span></h3>
 <p class="trace-meta">${new Date(t.started * 1000).toLocaleString()} · ${traceEsc(t.source || "-")} · trace ${traceEsc(t.trace_id.slice(0, 8))}</p>
 <div class="trace-stats"><div><b>${traceMs(t.total_ms ?? span * 1000)}</b><span>total</span></div><div><b>${t.spans}</b><span>steps</span></div>

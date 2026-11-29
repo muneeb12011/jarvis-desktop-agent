@@ -49,6 +49,8 @@ READ_ONLY = {
     "about_me",
     "update_plan",
     "daily_briefing",
+    "knowledge_search",
+    "research_result",
     "integrations_status",
     "job_result",
     "team_status",

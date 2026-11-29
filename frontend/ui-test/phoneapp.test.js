@@ -99,6 +99,41 @@ const sentOf = (pred) => sockets[0].sent.filter(pred);
 
   const teams = d.body.textContent;
   check("team card names the AI providers and the checker", /AI team: anthropic, gemini/.test(teams) && /checked by gemini/.test(teams) && /Prices · gemini/.test(teams));
+  // Alerts card (Intelligence)
+  click(d.querySelector('#tabs button[data-tab="tasks"]'));
+  await wait(10);
+  check("opening Tasks asks the PC for alerts", sentOf((m) => m.type === "intel" && m.op === "list").length >= 1);
+  sock.emit({
+    type: "intel", running: true, message: "",
+    sources: [{ key: "google:gmail", name: "Gmail inbox", last_ok: Date.now() / 1000 - 30, last_error: "", paused: "" },
+              { key: "slack:channel/dev", name: "Slack #dev", last_ok: null, last_error: "Zuvo isn't in that channel yet.", paused: "" }],
+    alerts: { enabled: true, min_priority: 2, rules: [{ id: "r1", source: "rss:*", type: "*", action: "mute" }], snoozed: {} },
+    events: [{ id: "e9", source: "slack:channel/dev", title: "#dev: <img src=x onerror=alert(1)>", content: "hi", ts: Date.now() / 1000, url: "javascript:alert(1)", priority: 2, status: "done", alert: "sent" }],
+    suggestions: [{ id: "e3", source: "google:gmail", title: "Ann: Project sync", ts: Date.now() / 1000, url: "https://mail.google.com/x", priority: 1, cause_hint: "", diagnosis: "",
+      meeting: { start: "2026-12-01T15:00:00+05:00", minutes: 30, conflicts: [{ title: "Dentist" }] },
+      suggestions: [{ id: "s1", kind: "reply_draft", label: "Save a reply draft in Gmail", detail: "Hi Ann,", status: "pending", result: "" }] }],
+  });
+  await wait(10);
+  check("alerts summary counts problems", /2 watched · 1 with a problem/.test(d.getElementById("intelSummary").textContent));
+  const ie = d.querySelector("#intelEvents li");
+  check("outside text stays text and bad links get no button", !ie.querySelector("img") && /onerror/.test(ie.textContent) && !ie.querySelector("a"));
+  const sg = d.querySelector("#intelSugg li");
+  check("a clash suggestion shows with Approve", /clashes with "Dentist"/.test(sg.textContent) && !!sg.querySelector("a[href^='https://mail.google.com']"));
+  click([...sg.querySelectorAll("button")].find((b) => b.textContent === "Approve"));
+  check("Approve goes to the PC", sentOf((m) => m.type === "intel" && m.op === "decide" && m.id === "s1" && m.approve === true && m.event_id === "e3").length === 1);
+  click(d.getElementById("intelSnooze"));
+  check("snooze all for an hour", sentOf((m) => m.op === "snooze" && m.source === "*" && m.minutes === 60).length === 1);
+  const lvl = d.getElementById("intelLevel"); lvl.value = "3"; lvl.dispatchEvent(new w.Event("change", { bubbles: true }));
+  check("alert level saves", sentOf((m) => m.op === "alerts" && m.changes.min_priority === 3).length === 1);
+  d.getElementById("intelRuleSource").value = "slack:*";
+  click(d.getElementById("intelRuleBtn"));
+  check("a rule can be added", sentOf((m) => m.op === "rule_add" && m.rule.source === "slack:*" && m.rule.action === "mute").length === 1);
+  click([...d.querySelectorAll("#intelRules button")].find((b) => b.textContent === "Remove"));
+  check("a rule can be removed", sentOf((m) => m.op === "rule_remove" && m.id === "r1").length === 1);
+  sock.emit({ type: "intel", error: "Zuvo is locked, so I can't do that." });
+  await wait(5);
+  check("a refusal is shown", /locked/.test(d.getElementById("toast").textContent));
+
   check("no runtime errors", errors.length === 0, errors.join("\n"));
   console.log(failures ? `\n${failures} PHONE APP CHECK(S) FAILED` : "\nALL PHONE APP CHECKS PASSED");
   process.exit(failures ? 1 : 0);

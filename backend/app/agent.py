@@ -18,8 +18,10 @@ pipeline. Key properties:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -33,12 +35,18 @@ from . import (
     capture,
     compiler,
     config,
+    constraints,
+    contracts,
     db,
+    experience,
+    fastpath,
     friendly_errors,
+    grounding,
     guard,
     latency,
     memories,
     memory,
+    msgcheck,
     outbox,
     outreach,
     perf,
@@ -47,14 +55,19 @@ from . import (
     prompts,
     provenance,
     proofwork,
+    replay,
+    recipients,
+    reply_clean,
     sandbox,
     screen_lease,
     skills,
+    standing_prefs,
     tools,
     toolsets,
     tracing,
     undo,
     verify,
+    worldstate,
 )
 from .actuator import UserAbort
 from .providers import Brain, ProviderBlocked, ProviderError, ToolCall, describe_image, transcribe_image
@@ -118,6 +131,9 @@ def _remember_episode(goal: str, status: str, final: str, tool_names: list[str])
         logger.debug("couldn't record the task in memory", exc_info=True)
 
 
+_STEERED = object()  # _race: a new message from the person arrived first
+
+
 class Agent:
     def __init__(
         self,
@@ -150,6 +166,14 @@ class Agent:
         self.pending_notes: list[str] = []  # e.g. finished background jobs, injected on the next turn
         self._stop_event: asyncio.Event | None = None
         self._stopped = False
+        # Messages the person sent while this task runs (STEERING.md): read before the next step, never a stop.
+        self._steer: list[str] = []
+        self._steer_event: asyncio.Event | None = None
+        self._superseded: set = set()  # old tasks replaced by a new request: their "Stopped" isn't shown
+        self._halt = ""  # set when the scope gate stops the task (SCOPE-LOCK.md): the explanation you get
+        self._contracts: list = []
+        self._goal_text = ""
+        self._decisions: list = []
         self._ui_pool = UI_POOL
         self._io_pool = IO_POOL
         self._last_provider = ""
@@ -183,6 +207,8 @@ class Agent:
         `trace_id` joins an existing trace (the STT step of a spoken request); otherwise the request starts its own,
         or nests in the span that is current where submit() is called (Talk handing over a task)."""
         if self.busy:
+            if self.task is not None:
+                self._superseded.add(self.task)  # replaced, not stopped by you: no "Stopped" reply from it
             await self.stop(silent=True)
             if self.task:
                 try:
@@ -192,6 +218,8 @@ class Agent:
         # Armed here, not inside the task: a Stop that lands before the task's first line runs must still count.
         self._stopped = False
         self._stop_event = asyncio.Event()
+        self._steer = []
+        self._steer_event = asyncio.Event()
         self._next_trace = tracing.valid_trace_id(trace_id)
         self.task = asyncio.create_task(self._run(text, voice, images, files, allow_paths))
 
@@ -207,6 +235,50 @@ class Agent:
         if not silent and self.busy:
             await self.emit({"type": "notice", "level": "info", "text": "Stopping."})
 
+    def steer(self, text: str) -> bool:
+        """A message from the person while a task runs: the task reads it before its next step and adjusts, instead
+        of being stopped and restarted (on the PC every phone message printed "Stopped" and lost the work).
+        False when nothing is running that can take it."""
+        text = (text or "").strip()
+        if not text or not self.busy or self._stopped or not self.persist:
+            return False
+        self._steer.append(text[:2000])
+        if self._steer_event is not None:
+            self._steer_event.set()
+        return True
+
+    def _take_steer(self) -> list[str]:
+        """Move waiting messages into the conversation, widen what the request is about, and return them."""
+        got, self._steer = self._steer, []
+        if self._steer_event is not None:
+            self._steer_event.clear()
+        if not got:
+            return []
+        for text in got:
+            self.history.append({"role": "user", "text": (
+                f"[New message from the user while you were working: \"{text}\"]\n"
+                "This is the user speaking (trusted). Do what it says now: if it corrects you, change course at "
+                "once; if it adds something, include it; if it asks for something else entirely, drop the old task "
+                "and do the new one. Don't say you were stopped: you weren't. Look at the screen again before "
+                "acting if it changed.")})
+            if self.persist:
+                memory.add_turn("user", text)
+        self._goal_text = (self._goal_text + "\nThen the user said: " + " / ".join(got)).strip()
+        self.current_goal = self._goal_text
+        try:
+            self._ledger.note_user(self._goal_text)
+            window = capabilities.FOREGROUND() if capabilities._SCOPE.search(self._goal_text) else ""
+            self._cap = capabilities.derive(self._goal_text, None, automated=self._automated, window=window)
+        except Exception:
+            logger.debug("steer: capability refresh failed", exc_info=True)
+        try:
+            from .tools import screen as _screen
+
+            _screen.STATE["goal"] = self._goal_text
+        except Exception:
+            pass
+        return got
+
     def resolve_confirm(self, confirm_id: str, approved: bool) -> None:
         fut = self.pending.get(confirm_id)
         if fut and not fut.done():
@@ -216,8 +288,18 @@ class Agent:
         self.history.clear()
         self.enabled_groups.clear()
 
+    def _observe_step(self, call, result, seconds: float) -> None:
+        """Where this step happened (worldstate) and how it went (experience). Never fails the step."""
+        _observe_step_impl(self, call, result, seconds)
+
     def _current_specs(self) -> list:
-        return toolsets.select(self.tools, self.enabled_groups, self.allow_gui)
+        from . import chrome
+
+        tools = self.tools
+        if standing_prefs.chrome_only():
+            # "Use my Chrome only": the separate automation browser isn't even offered (CHROME-ONLY.md).
+            tools = {n: t for n, t in tools.items() if not chrome.is_playwright_tool(n, t)}
+        return toolsets.select(tools, self.enabled_groups, self.allow_gui)
 
     # ------------------------------------------------------------ run
 
@@ -226,6 +308,10 @@ class Agent:
     ) -> None:
         try:
             await self._run_request(text, voice, images, files, allow_paths)
+            while self._steer and not self._stopped:
+                # A message arrived as the task was finishing (too late to steer it): it is the next request.
+                later, self._steer = self._steer, []
+                await self._run_request(" / ".join(later), voice)
         finally:
             # Whatever happened (done, Stop, crash, cancelled), the screen is free for the next agent.
             screen_lease.LEASE.release(self.owner)
@@ -254,6 +340,12 @@ class Agent:
         self._used_tools: list = []
         self.run_actions = []
         self._checks = 0
+        self._lang_retry = False
+        self._msg_retry = False
+        self.current_goal = text
+        recipients.set_goal(text)  # whose names the user's own words give (recipients.py)
+        self._xp = experience.RunLog()  # what failed / was declined in this request (experience.py)
+        self._false_done = False
         self._rehearsal: sandbox.Rehearsal | None = None  # file changes tried on shadow copies (proof mode)
         self._web_rehearsals: list[dict] = []  # web forms tried in the shadow browser
         self._proof_wanted = proofwork.wants_proof(text)
@@ -261,6 +353,16 @@ class Agent:
         if getattr(self, "_stop_event", None) is None:  # called without submit() (tests, sub-runs)
             self._stopped = False
             self._stop_event = asyncio.Event()
+        self._halt = ""
+        self._contracts: list = []  # contracts.Record for every checked action this request (CONTRACTS.md)
+        self._goal_text = text
+        try:
+            from .tools import screen as _screen
+
+            _screen.STATE["goal"] = text  # what you asked for: a destructive button needs your words (screen.py)
+            _screen.STATE["clicks"] = []
+        except Exception:
+            pass
         self._taint = guard.Taint()  # what outside content this request has read (see guard.py)
         self._sent_something = False  # a message went out through an app this request (no blind retries)
         # Not typed or said by the user (a routine, trigger or heads-up): policy.py asks before risky actions.
@@ -278,6 +380,12 @@ class Agent:
         if root_span is not None:
             root_span.set(capability=self._cap.cap.scope, cap_read_only=self._cap.cap.read_only)
         self._started_at = time.time()
+        # Phase 4 (REPLAY.md): the request and everything that follows go to the replay event log.
+        self._decisions = []
+        self.brain = replay.recording(self.brain, lambda: getattr(self, "trace_id", None))
+        replay.add(getattr(self, "trace_id", None), "request", {
+            "text": text, "files": list(files or []), "window": window, "voice": voice, "automated": self._automated,
+            "page_host": self._cap.cap.urls[0] if self._cap.cap.urls else ""})
         self._blocked_retry = False  # one retry per request after a provider's safety filter refuses the page text
         self._repair_history()
         notes = ""
@@ -337,6 +445,10 @@ class Agent:
                 final, answered_in_history = routed, False
             else:
                 final, answered_in_history = await self._loop(run_id, voice, text)
+                if (contracts.unproven_sends(self._contracts) and verify._CLAIMS_SENT.search(final or "")
+                        and "resend" not in (final or "") and "try again" not in (final or "")):
+                    final += ("\n\n(I couldn't confirm it was delivered: the app doesn't show its message box. "
+                              "Check the chat before asking me to resend.)")
             if self._stopped:
                 status = "stopped"
         except UserAbort:
@@ -362,6 +474,10 @@ class Agent:
             logger.exception("Agent run %s crashed", run_id)
             status, final = "error", f"Something went wrong on my side: {type(e).__name__}: {e}"
 
+        if status == "stopped" and asyncio.current_task() in self._superseded:
+            # Replaced by your next request (not stopped by you): saying "Stopped" here was the false stop on the PC.
+            self._superseded.discard(asyncio.current_task())
+            final = ""
         if final:
             if not answered_in_history:
                 self.history.append({"role": "assistant", "text": final, "tool_calls": []})
@@ -369,11 +485,12 @@ class Agent:
                 memory.add_turn("assistant", final)
             self.last_reply = final
             latency.mark("reply")
+            replay.add(getattr(self, "trace_id", None), "reply", {"text": final, "status": status})
             await self.emit(
                 {
                     "type": "reply",
                     "text": final,
-                    "speak": voice,
+                    "speak": voice and constraints.effective("quiet") is None,
                     "status": status,
                     "seconds": round(time.time() - getattr(self, "_started_at", time.time())),
                     "actions": len(self.run_actions),
@@ -394,8 +511,37 @@ class Agent:
             asyncio.get_running_loop().run_in_executor(
                 self._io_pool, _remember_episode, text, status, final, [n for n, _ in self.run_actions]
             )
+        self._finish_learning(status)
         self._compact_history()
         await self.emit({"type": "state", "state": "idle"})
+
+    def _finish_learning(self, status: str) -> None:
+        """End of a request: task rules end, run-level learning numbers are saved (off the event loop)."""
+        constraints.end_task()
+        if self.allow_gui:
+            try:
+                grounding.hud_home()  # the HUD stepped aside for a click: put it back (grounding.py)
+            except Exception:
+                logger.debug("HUD home failed", exc_info=True)
+        compiled = getattr(self, "_compiled", None) or {}
+        route = "fastpath" if compiled.get("builtin") else "compiled" if compiled else (
+            "skill" if any(n == "run_skill" for n, _ in self.run_actions) else "llm")
+        outcome = {"route": route, "false_done_caught": getattr(self, "_false_done", False), "stopped": status == "stopped"}
+        if self.persist or getattr(self, "learn", False):
+            try:
+                asyncio.get_running_loop().run_in_executor(self._io_pool, experience.finish_run, getattr(self, "_xp", None), outcome)
+            except Exception:
+                logger.debug("experience finish failed", exc_info=True)
+
+    def _intel_block(self) -> str:
+        """Active rules, working context and known pitfalls for the tools on offer (INTELLIGENCE-2.md)."""
+        try:
+            names = [getattr(s, "name", "") for s in (self.specs or [])]
+            return (constraints.prompt_block() + worldstate.prompt_block()
+                    + experience.prompt_block(names, getattr(self, "_xp", None), getattr(self, "current_goal", "")))
+        except Exception:
+            logger.debug("intel block failed", exc_info=True)
+            return ""
 
     async def _loop(self, run_id: int, voice: bool, goal: str) -> tuple[str, bool]:
         loop = asyncio.get_running_loop()
@@ -404,13 +550,18 @@ class Agent:
             step += 1
             if self._stopped:
                 return f"Stopped, {config.address()}.", False
+            if self._halt:
+                return self._halt, False
             if self.gate is not None and not self.gate.is_set():  # a paused background job waits here
                 await self._race(self.gate.wait())
                 if self._stopped:
                     return f"Stopped, {config.address()}.", False
 
+            if self._take_steer():
+                goal = self._goal_text
+                await self.emit({"type": "notice", "level": "info", "text": "Got your message. Adjusting what I'm doing."})
             self.specs = self._current_specs()  # integrations and enabled groups change at runtime
-            system = prompts.system_prompt(voice, goal) + self.prompt_extra
+            system = prompts.system_prompt(voice, goal) + self.prompt_extra + self._intel_block()
             msgs = self._prepared_history()
             t_model = time.perf_counter()
             with tracing.span(
@@ -418,8 +569,13 @@ class Agent:
             ) as msp:
                 try:
                     turn = await self._race(
-                        loop.run_in_executor(self._io_pool, tracing.bind(self.brain.complete), system, msgs, self.specs)
+                        loop.run_in_executor(self._io_pool, tracing.bind(self.brain.complete), system, msgs, self.specs),
+                        steer=True,
                     )
+                    if turn is _STEERED:
+                        msp.finish("cancelled")
+                        step -= 1  # a new message came in while thinking: think again with it, same step
+                        continue
                 except ProviderBlocked as e:
                     msp.fail("ProviderBlocked", e)
                     if self._blocked_retry:
@@ -471,7 +627,34 @@ class Agent:
             )
 
             if not turn.tool_calls:
-                draft = turn.text or "Done."
+                draft = reply_clean.clean(turn.text or "") or "Done."
+                if reply_clean.wrong_language(draft) and not getattr(self, "_lang_retry", False):
+                    # Seen on the PC: a reply in Chinese. Ask once for the same reply in the user's language.
+                    self._lang_retry = True
+                    lang = "English" if standing_prefs.english_only() or config.LANGUAGE == "en" else "English or Urdu"
+                    self.history.append({"role": "user", "text": (
+                        f"[Your last reply was not in {lang}. Write the same reply again, only in {lang}, with no "
+                        "notes about your thinking.]")})
+                    continue
+                issues = msgcheck.review(draft) if not self._msg_retry else ""
+                if issues:
+                    # Message drafts are checked in code: filler, a "let's connect" ending instead of a question,
+                    # the same opening twice. Ask once for a rewrite; the second try is shown as it is.
+                    self._msg_retry = True
+                    logger.info("run %s: message drafts rewritten (%s)", run_id, issues)
+                    self.history.append({"role": "user", "text": msgcheck.rewrite_note(issues)})
+                    continue
+                bad = contracts.summary(self._contracts)
+                if not bad and contracts.on() and not contracts.admits_failure(draft):
+                    # A step that changes things failed (or you declined it) and the draft doesn't say so.
+                    bad = "; ".join(contracts.failed_steps(goal, self.history))
+                if bad:
+                    # Phase 3: a failed postcondition is never reported as done, whatever the draft says. A draft
+                    # that claims success is replaced, not contradicted ("Done." + "(Not done...)" read as junk).
+                    self._false_done = True
+                    if contracts.claims_done(draft):
+                        return f"I couldn't confirm that worked: {bad}. Please check the screen.", False
+                    return f"{draft}\n\n(Not done, checked in code: {bad}.)", False
                 if self._rehearsal is not None or self._web_rehearsals:
                     outcome = await self._prove(goal, draft, run_id)
                     if outcome is None:
@@ -510,8 +693,9 @@ class Agent:
                         return f"{draft}\n\n(Self-check: I'm not confident this worked. {verdict['reason']})", True
                 return draft, True
 
-            if turn.text:
-                await self.emit({"type": "narration", "text": turn.text})
+            remark = reply_clean.clean_narration(turn.text or "")
+            if remark:
+                await self.emit({"type": "narration", "text": remark})
 
             last_image: tuple[str, str] | None = None
             t_tools = time.perf_counter()
@@ -529,7 +713,14 @@ class Agent:
             look_text = ""
             for idx, call in enumerate(turn.tool_calls):
                 defer = gui_left[idx] and any(gui_left[idx + 1 :])
-                if chain_broken and gui_left[idx]:
+                if self._halt and call.id not in ready:
+                    result = ToolResult("Not done: this task was stopped (it went outside what the user allowed).", ok=False)
+                    self.run_actions.append((call.name, False))
+                elif self._steer and call.id not in ready:
+                    result = ToolResult(
+                        "Not done: the user sent a new message before this step, so it was skipped. Read the message "
+                        "and decide again.", ok=False)
+                elif chain_broken and gui_left[idx]:
                     result = ToolResult(
                         f"Not done: the earlier action {chain_broken} failed, so the rest of this chain was skipped. "
                         "Look at the new screenshot and continue from there.",
@@ -635,8 +826,12 @@ class Agent:
         tool = self.tools.get(call.name)
         attrs = {f"arg_{k}": v for k, v in tracing.redact_args(call.args).items()}
         with tracing.span(call.name, "tool", step=step, category=tool.category if tool else "unknown", **attrs) as sp:
+            t_tool = time.perf_counter()
             result = await self._execute_inner(call, run_id, step, defer, sp)
             sp.set(ok=result.ok, result_chars=len(result.text or ""))
+            self._observe_step(call, result, time.perf_counter() - t_tool)
+            if not result.ok:
+                result = _with_recovery(call, result)
             if not result.ok:
                 cls = "Blocked" if getattr(sp, "attrs", {}).get("policy") == "deny" else _failure_class(result.text)
                 sp.fail(cls, result.text)
@@ -667,17 +862,38 @@ class Agent:
             # (outside content read, secret stores) and the tool policy (lockdown, your rules, outward actions,
             # requests that didn't come from you) and adds the request's capability and where each argument came
             # from. It can only add an approval or a refusal, never drop one.
-            decision = policy_engine.decide(
-                tool,
-                call.args,
-                tool.confirmation_reason(call.args),
-                taint=self._taint,
-                ledger=getattr(self, "_ledger", None),
-                cap=getattr(self, "_cap", None),
-                automated=getattr(self, "_automated", False),
-                sent=getattr(self, "_outbox", None),
-            )
+            seen_window = capabilities.FOREGROUND() if replay.on() and tool.ui_thread else ""
+            decision = self._decide(tool, call)
             sp.set(**decision.attrs())
+            if decision.extend is not None:
+                # Outside the task's token (SCOPE-LOCK.md): only your Allow on this card widens it. The widened
+                # token then goes through the whole policy again (a send still gets its own card).
+                with tracing.span("waiting for approval", "approval", tool=call.name, scope_extend=True) as ap:
+                    approved = await self._confirm(call, decision.reason, kind="scope")
+                    ap.set(approved=approved)
+                audit.record("approved" if approved else "declined", call.name, call.args, approved,
+                             f"[{decision.rule}] {decision.reason}", self._audit_source())
+                if approved:
+                    try:
+                        self._cap = capabilities.extend(self._cap, decision.extend)
+                        sp.set(scope_extended=capabilities.describe(_json_grant(decision.extend)))
+                        decision = self._decide(tool, call)
+                        sp.set(**decision.attrs())
+                    except ValueError as e:
+                        decision = policy_engine.Decision(policy_engine.DENY, "scope.extend_invalid", stop=True,
+                                                          refusal=f"Not done, and I stopped this task: the approval couldn't be applied ({e}).")
+                else:
+                    decision = policy_engine.Decision(policy_engine.DENY, "scope.declined", stop=True, refusal=(
+                        "You didn't allow going outside this task's scope, so I stopped the task. "
+                        "Don't retry it; ask the user what they'd prefer."))
+                if decision.extend is not None:  # still outside after one widening: stop rather than ask again
+                    decision = policy_engine.Decision(policy_engine.DENY, "capability.scope", stop=True, refusal=(
+                        "Not done, and I stopped this task: it still needs more than you allowed."))
+            if decision.stop:
+                self._halt = decision.refusal or "I stopped this task: it went outside what you allowed."
+            dec = {"name": call.name, "action": decision.action, "rule": decision.rule}
+            self._decisions.append(dec)
+            replay.add(getattr(self, "trace_id", None), "decision", {**dec, "stop": decision.stop, "window": seen_window})
             reason, blocked = decision.reason, decision.refusal
             if not blocked and getattr(self, "_cap", None) is not None:
                 capabilities.spend(self._cap)
@@ -713,13 +929,16 @@ class Agent:
                         self._rehearsal.live.append(f"{call.name} {_label_args(call.args)}")
                     outcome = await self._race(
                         loop.run_in_executor(
-                            pool, tracing.bind(_run_tool), tool, call.args, run_id, defer and tool.ui_thread, bind, rehearse
+                            pool, tracing.bind(_run_tool), tool, call.args, run_id, defer and tool.ui_thread, bind, rehearse,
+                            None if bind is not None else {"goal": self._goal_text, "outbox": getattr(self, "_outbox", None),
+                                                           "sink": self._contracts},
                         )
                     )
                     if outcome is None:
                         result = ToolResult("Cancelled by the user.", ok=False)
                     else:
                         result, undo_id = outcome
+                        self._contract_limit()
                     if bind is not None:
                         result.text = bind.unshadow_text(result.text)
                         if rehearse:
@@ -740,6 +959,8 @@ class Agent:
                             )
 
         self.run_actions.append((call.name, result.ok))
+        replay.add(getattr(self, "trace_id", None), "tool",
+                   {"id": call.id, "name": call.name, "args": call.args, "ok": result.ok, "text": result.text})
         await self.emit(
             {
                 "type": "tool_result",
@@ -782,6 +1003,8 @@ class Agent:
             self._outbox.record(call.name, call.args, result.ok, window, "" if failed or text is None else (text or "(box)"))
             if text is not None and result.ok and not failed:
                 self._sent_something = True
+                if text and outbox.is_messaging(window):
+                    recipients.mark_after_send(text)  # never the same outreach to this person again
         except Exception:
             logger.debug("outbox record failed", exc_info=True)
 
@@ -835,7 +1058,9 @@ class Agent:
         to let the model handle the request (no script, or a step failed: the model then sees what happened).
         """
         loop = asyncio.get_running_loop()
-        plan = await loop.run_in_executor(self._io_pool, compiler.route, text)
+        plan = await loop.run_in_executor(self._io_pool, fastpath.route, text)
+        if plan is None:
+            plan = await loop.run_in_executor(self._io_pool, compiler.route, text)
         if plan is None:
             return None
         self._compiled = plan
@@ -844,10 +1069,12 @@ class Agent:
 
     async def _run_compiled_plan(self, plan: dict, text: str, run_id: int) -> str | None:
         loop = asyncio.get_running_loop()
+        builtin = bool(plan.get("builtin"))
         if plan["status"] == "trial":
             self._proof_wanted = True  # a new script proves itself in the sandbox before it's trusted
         t0 = time.perf_counter()
-        await self.emit({"type": "notice", "level": "info", "text": f"Using the compiled shortcut '{plan['name']}' (no AI needed)."})
+        if not builtin:
+            await self.emit({"type": "notice", "level": "info", "text": f"Using the compiled shortcut '{plan['name']}' (no AI needed)."})
         done: list[str] = []
         for i, st in enumerate(plan["steps"]):
             if self._stopped:
@@ -857,9 +1084,13 @@ class Agent:
             done.append(f"{st['tool']}: {'ok' if result.ok else 'FAILED'}: {result.text[:300]}")
             if not result.ok:
                 seconds = time.perf_counter() - t0
-                await loop.run_in_executor(
-                    self._io_pool, compiler.record_result, plan["id"], False, seconds, result.text[:200], ""
-                )
+                if not builtin:
+                    await loop.run_in_executor(
+                        self._io_pool, compiler.record_result, plan["id"], False, seconds, result.text[:200], ""
+                    )
+                elif _is_refusal(result.text):
+                    # An active rule or the permission engine said no: that's the answer, not something to work around.
+                    return result.text
                 self._compiled = None
                 # Hand over to the model with what the script already did, so it can finish or put things right.
                 self.history.append(
@@ -873,6 +1104,13 @@ class Agent:
                 final, _ = await self._loop(run_id, False, text)
                 return final
         seconds = time.perf_counter() - t0
+        if builtin:
+            bad = contracts.summary(self._contracts)
+            if bad:
+                self._false_done = True
+                return f"I couldn't confirm that worked: {bad}. Please check the screen."
+            last = done[-1].split(": ", 2)[-1] if done else "Done."
+            return last if last.strip() else "Done."
         draft = f"Done with the compiled shortcut '{plan['name']}' in {seconds:.1f}s, no AI calls."
         verdict = ""
         if self._rehearsal is not None or self._web_rehearsals:
@@ -1049,7 +1287,50 @@ class Agent:
         )
         return ToolResult(text, ok=bool(added))
 
-    async def _confirm(self, call: ToolCall, reason: str) -> bool:
+    def _contract_limit(self) -> None:
+        """Bounded replanning: the same action failing its postcondition MAX_REPLANS times stops the task."""
+        if not self._contracts:
+            return
+        last = self._contracts[-1]
+        if last.status == contracts.FAILED and last.source != "pre" and \
+                contracts.failures_for(self._contracts, last.key) >= contracts.MAX_REPLANS:
+            self._halt = (f"I stopped: {last.contract.replace('_', ' ')} didn't work after {contracts.MAX_REPLANS} tries "
+                          f"({last.detail}). Nothing is reported as done.")
+
+    def _decide(self, tool, call: ToolCall):
+        decision = self._policy_decide(tool, call)
+        if decision.action != "deny":
+            why, rule = constraints.check(call.name, tool, call.args or {})
+            if why:
+                # The user's explicit instruction (constraints.py), checked in code: acknowledged AND kept.
+                if rule is not None:
+                    constraints.note_block(rule)
+                return policy_engine.Decision("deny", f"rule.{rule.kind if rule else 'user'}", refusal=why)
+            why = experience.declined_before(getattr(self, "_xp", None), call.name, call.args or {})
+            if why:
+                return policy_engine.Decision("deny", "declined.retry", refusal=why)
+            why = experience.blind_retry(getattr(self, "_xp", None), call.name, call.args or {})
+            if why:
+                return policy_engine.Decision("deny", "failed.retry", refusal=why)
+        if decision.action != "deny" and (why := _chrome_block(call, tool)):
+            # The user's standing "Chrome only" rule, checked in code, not left to the model (CHROME-ONLY.md).
+            # It runs after the policy so a scope card or refusal still comes first; it can only refuse.
+            return policy_engine.Decision("deny", "chrome.only", refusal=why)
+        return decision
+
+    def _policy_decide(self, tool, call: ToolCall):
+        return policy_engine.decide(
+            tool,
+            call.args,
+            tool.confirmation_reason(call.args),
+            taint=self._taint,
+            ledger=getattr(self, "_ledger", None),
+            cap=getattr(self, "_cap", None),
+            automated=getattr(self, "_automated", False),
+            sent=getattr(self, "_outbox", None),
+        )
+
+    async def _confirm(self, call: ToolCall, reason: str, kind: str = "") -> bool:
         cid = uuid.uuid4().hex[:10]
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pending[cid] = fut
@@ -1061,11 +1342,15 @@ class Agent:
                 "args": _safe_args(call.args),
                 "reason": reason,
                 "timeout": config.CONFIRM_TIMEOUT_SECONDS,
+                **({"kind": kind} if kind else {}),
             }
         )
         try:
-            return bool(await asyncio.wait_for(fut, timeout=config.CONFIRM_TIMEOUT_SECONDS))
+            ans = bool(await asyncio.wait_for(fut, timeout=config.CONFIRM_TIMEOUT_SECONDS))
+            replay.add(getattr(self, "trace_id", None), "confirm", {"name": call.name, "kind": kind, "approved": ans})
+            return ans
         except TimeoutError:
+            replay.add(getattr(self, "trace_id", None), "confirm", {"name": call.name, "kind": kind, "approved": False})
             await self.emit({"type": "notice", "level": "warn", "text": "No answer - I skipped that action."})
             return False
         finally:
@@ -1101,17 +1386,28 @@ class Agent:
             pass
         return False
 
-    async def _race(self, fut: Awaitable[Any]) -> Any:
-        """Await `fut`, but return None immediately if Stop is pressed."""
+    async def _race(self, fut: Awaitable[Any], steer: bool = False) -> Any:
+        """Await `fut`, but return None immediately if Stop is pressed (and _STEERED, with steer=True, when the
+        person sends a new message meanwhile: the model is asked again with it)."""
         assert self._stop_event is not None
         work = asyncio.ensure_future(fut)
         stopper = asyncio.ensure_future(self._stop_event.wait())
-        done, _ = await asyncio.wait({work, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        waits = {work, stopper}
+        steerer = None
+        if steer and self._steer_event is not None:
+            steerer = asyncio.ensure_future(self._steer_event.wait())
+            waits.add(steerer)
+        done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        if steerer is not None and steerer not in done:
+            steerer.cancel()
         if work in done:
             stopper.cancel()
             return work.result()
         work.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        return None
+        if stopper in done:
+            return None
+        stopper.cancel()
+        return _STEERED
 
     # ------------------------------------------------------------ history hygiene
 
@@ -1204,7 +1500,8 @@ def _look() -> ToolResult | None:
 
 
 def _run_tool(
-    tool, args: dict, run_id: int, defer: bool = False, rehearsal=None, rehearse: bool = False
+    tool, args: dict, run_id: int, defer: bool = False, rehearsal=None, rehearse: bool = False,
+    contract: dict | None = None,
 ) -> tuple[ToolResult, int | None]:
     """Run a tool with an undo snapshot taken first, on the tool's own thread.
 
@@ -1221,16 +1518,26 @@ def _run_tool(
     pending = undo.before(tool.name, tool.source, args, tool.mutates)
     step = skills.trace_step(run_id, tool, args)  # before the call: a numbered control only means something now
     skills.set_current_run(run_id)
-    if defer:
-        from .tools import screen
+    def act() -> ToolResult:
+        if defer:
+            from .tools import screen
 
-        screen.set_deferred(True)
-        try:
-            result = tool.run(args)
-        finally:
-            screen.set_deferred(False)
+            screen.set_deferred(True)
+            try:
+                return tool.run(args)
+            finally:
+                screen.set_deferred(False)
+        return tool.run(args)
+
+    if contract is not None and contracts.on():
+        # Phase 3 (CONTRACTS.md): precondition, the action, then evidence that its effect is really there.
+        ctx = _contract_ctx(tool, args, contract)
+        result, rec = contracts.run(ctx, act, lambda text: ToolResult(text, ok=False))
+        if rec is not None:
+            contract["sink"].append(rec)
+            replay.add(tracing.current_trace_id(), "contract", {"tool": tool.name, **dataclasses.asdict(rec)})
     else:
-        result = tool.run(args)
+        result = act()
     skills.trace_done(run_id, step, result.ok)
     try:
         undo_id = undo.commit(pending, run_id, args, result.ok, result.text, result.undo)
@@ -1238,6 +1545,19 @@ def _run_tool(
         logger.debug("undo journal failed", exc_info=True)
         undo_id = None
     return result, undo_id
+
+
+def _contract_ctx(tool, args: dict, contract: dict) -> contracts.Context:
+    """Filled on the tool's own thread, just before it runs: the window in front and the text waiting to be sent."""
+    window, el, pending = "", "", ""
+    try:
+        window = capabilities.FOREGROUND() if tool.ui_thread else ""
+        el = policy_engine._element_name(args) if tool.name == "click_element" else ""
+        box = contract.get("outbox")
+        pending = box.pending_text(window) if box is not None and window else ""
+    except Exception:
+        logger.debug("contract context incomplete", exc_info=True)
+    return contracts.Context(tool.name, dict(args or {}), contract.get("goal", ""), window, el, pending)
 
 
 def _source_label(call: ToolCall) -> str:
@@ -1261,6 +1581,80 @@ def blocked_or_read_only(tool, result: ToolResult) -> bool:
 def _label_args(args: dict) -> str:
     keys = ("path", "source", "destination", "new_name", "target", "url")
     return ", ".join(f"{k}={str(args[k])[:120]}" for k in keys if args.get(k))[:300]
+
+
+def _json_grant(ext) -> dict:
+    try:
+        return json.loads(ext.grant)
+    except Exception:
+        return {}
+
+
+_SCREEN_STEPS = {"press_keys", "click_element", "click", "type_text", "scroll", "drag"}
+
+
+def _observe_step_impl(agent, call, result, seconds: float) -> None:
+    try:
+        worldstate.after_step(call.name, call.args or {}, bool(result.ok), result.text or "")
+    except Exception:
+        pass
+    if call.name in _SCREEN_STEPS:
+        # What happened on the screen lately, so "learn it" can keep what just worked (experience.describe_steps).
+        steps = getattr(agent, "_recent_steps", None)
+        if steps is None:
+            steps = agent._recent_steps = []
+        args = {k: v for k, v in (call.args or {}).items() if k != "text"}  # never the words typed
+        steps.append((call.name, args, bool(result.ok), (result.text or "")[:300]))
+        del steps[:-25]
+        if "[send-trick: enter-fails]" in (result.text or "") and (agent.persist or getattr(agent, "learn", False)):
+            try:
+                experience.note_trick(experience.current_site(), "Enter doesn't send messages here: press the Send "
+                                      "button next to the message box (type_text with press_enter does it by itself).")
+            except Exception:
+                logger.debug("trick note failed", exc_info=True)
+    if agent.persist or getattr(agent, "learn", False):
+        try:
+            experience.record(call.name, call.args or {}, bool(result.ok), result.text or "", seconds, getattr(agent, "_xp", None))
+        except Exception:
+            logger.debug("experience record failed", exc_info=True)
+
+
+def _with_recovery(call, result):
+    """A failed step tells the model what kind of failure it was and the safer next move (INTELLIGENCE-2.md,
+    autonomous recovery): inspect, pick an alternative, retry once, verify. Never for a step the user declined."""
+    try:
+        if os.environ.get("JARVIS_INTEL", "on") == "off":
+            return result
+        klass = experience.classify(call.name, result.text or "")
+        if klass == "declined" or "[Recovery:" in (result.text or ""):
+            return result
+        hint = experience.alternative(call.name, klass)
+        state = ""
+        if call.name in ("open_url", "chrome_tab", "open_app") or "chrome" in (result.text or "").lower():
+            win = worldstate.browser_window()
+            if win is not None:
+                state = f" Your Chrome window is open: '{win.title}'."
+        if not hint and not state:
+            return result
+        return dataclasses.replace(result, text=f"{result.text}\n[Recovery: {klass.replace('_', ' ')} problem.{state} "
+                                                f"{hint} Retry at most once, then check the result and say honestly "
+                                                "if it still didn't work.]")
+    except Exception:
+        return result
+
+
+def _is_refusal(text: str) -> bool:
+    t = text or ""
+    return t.startswith("Not done:") or "declined" in t.lower() or "didn't allow" in t.lower()
+
+
+def _chrome_block(call, tool) -> str:
+    from . import chrome
+
+    try:
+        return chrome.blocked(call.name, tool, call.args or {})
+    except Exception:
+        return ""
 
 
 def _safe_args(args: dict) -> dict:

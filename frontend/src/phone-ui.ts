@@ -22,8 +22,9 @@ interface PhoneStatus {
   devices: PhoneDevice[];
   addresses: { secure: string; lan: string[]; tailscale_ip: string[]; tailscale: { installed?: boolean; running?: boolean; dns?: string; serving?: boolean } };
   pairing: { expires?: number; short?: string; paired?: PhoneDevice } | null;
+  tls?: { on: boolean; port: number; error: string; fingerprint: string };
 }
-interface PhonePair { url: string; base: string; choices: string[]; short: string; expires: number; qr: string; secure: boolean }
+interface PhonePair { url: string; base: string; choices: string[]; short: string; expires: number; qr: string; secure: boolean; own_cert?: boolean; fingerprint?: string; trust_url?: string; trust_qr?: string }
 
 let phoneState: PhoneStatus | null = null;
 let phonePairing: PhonePair | null = null;
@@ -227,9 +228,17 @@ function renderPhoneSettings() {
       }
       if (a.lan.length) {
         const row = phoneEl("p", "hint");
-        row.appendChild(phoneEl("b", "", "Same Wi-Fi: "));
+        row.appendChild(phoneEl("b", "", st.tls?.on ? "Same Wi-Fi (encrypted): " : "Same Wi-Fi: "));
         row.appendChild(phoneEl("code", "", a.lan.join("  ")));
         where.appendChild(row);
+      }
+      if (st.tls?.on && st.tls.fingerprint) {
+        const row = phoneEl("p", "hint phoneFp");
+        row.appendChild(document.createTextNode("Wi-Fi uses Zuvo's own HTTPS certificate. If you install it on the phone, its SHA-256 fingerprint must be: "));
+        row.appendChild(phoneEl("code", "", st.tls.fingerprint));
+        where.appendChild(row);
+      } else if (st.tls && !st.tls.on && st.tls.error) {
+        where.appendChild(phoneEl("p", "connNote bad", `HTTPS on Wi-Fi is off: ${st.tls.error}`));
       }
       if (!a.secure) {
         const ts = a.tailscale || {};
@@ -247,6 +256,22 @@ function renderPhoneSettings() {
       nodes.push(where);
 
       // pairing
+      if (phonePairing && phonePairing.trust_qr && phonePairing.trust_url) {
+        // Step 1 (once per phone): trust this PC's own certificate, so the link opens without a "not private" warning.
+        const trust = phoneEl("div", "phonePair phoneTrust");
+        const tq = phoneEl("div", "phoneQr");
+        tq.innerHTML = phonePairing.trust_qr; // an SVG made by our own backend from the trust page's address
+        trust.appendChild(tq);
+        const ti = phoneEl("div", "phonePairInfo");
+        ti.appendChild(phoneEl("p", "", "First time on this phone? Scan this first to make the link trusted (no more security warning)."));
+        const tl = phoneEl("p", "hint");
+        tl.appendChild(document.createTextNode("It opens "));
+        tl.appendChild(phoneEl("code", "", phonePairing.trust_url));
+        tl.appendChild(document.createTextNode(": download the certificate, install it as a CA certificate, then scan the pairing code below."));
+        ti.appendChild(tl);
+        trust.appendChild(ti);
+        nodes.push(trust);
+      }
       if (phonePairing) {
         const pair = phoneEl("div", "phonePair");
         const qr = phoneEl("div", "phoneQr");
@@ -273,6 +298,7 @@ function renderPhoneSettings() {
           info.appendChild(sel);
         }
         if (!phonePairing.secure) info.appendChild(phoneEl("p", "hint", "Wi-Fi address: chat, approvals and the screen work; voice and notifications need the secure address."));
+        else if (phonePairing.own_cert) info.appendChild(phoneEl("p", "hint", "Encrypted with this PC's own certificate. If the phone still warns that the connection isn't private, scan the first code above to trust it (once), or tap Advanced > Proceed for now."));
         info.appendChild(phoneEl("p", "hint", ""));
         (info.lastChild as HTMLElement).id = "phoneCountdown";
         info.appendChild(phoneBtn("Cancel", "ghost", () => phoneStopPairing(true)));

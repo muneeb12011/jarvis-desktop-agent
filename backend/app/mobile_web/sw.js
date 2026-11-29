@@ -1,6 +1,6 @@
 /* Zuvo phone app service worker: offline shell, push notifications, and approve/deny straight from a
    notification (Android shows the buttons; on iPhone a tap opens the app at the approval). */
-const SHELL = "jarvis-shell-v2";
+const SHELL = "jarvis-shell-v3";
 const FILES = ["/", "/app.js", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/favicon.png"];
 
 self.addEventListener("install", (e) => {

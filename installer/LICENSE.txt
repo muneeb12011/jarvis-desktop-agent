@@ -1,0 +1,38 @@
+ZUVO - LICENSE AND PRIVACY
+
+Please read this before installing.
+
+1. WHAT ZUVO DOES
+Zuvo is an AI assistant that operates your PC: it sees your screen, moves the mouse, types, and uses accounts you
+connect (email, calendar, chat). It always asks before it sends a message or email, posts, buys, deletes files
+or installs software.
+
+2. YOUR DATA
+There is no Zuvo account or Zuvo server, and Zuvo collects no analytics or telemetry. Settings, memories, logs and
+keys stay on this PC (keys are encrypted with Windows). When you use it, your request and the screenshots or
+screen text a task needs go to the AI provider YOU choose in Settings (Gemini, Claude, OpenAI, Groq and others;
+Ollama keeps everything on this PC). Voice goes to the speech provider you choose. Connected services get only
+the calls needed for what you ask. The full policy is in PRIVACY.md next to the app and on the project page.
+
+3. LICENSE
+Zuvo
+Copyright (c) 2026 Muneeb. All rights reserved.
+
+This software and its source code are the property of the copyright holder.
+
+You may download, install and use Zuvo on computers you own or control, for personal or business use.
+
+You may not, without written permission from the copyright holder:
+  - sell, rent, sublicense or redistribute Zuvo or any part of it;
+  - publish a modified version or a product built from its source code;
+  - remove or change this notice.
+
+Third-party components keep their own licenses (see the licenses of the packages listed in
+backend/requirements.txt and frontend/package.json).
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. ZUVO CONTROLS YOUR
+MOUSE, KEYBOARD AND CONNECTED ACCOUNTS AT YOUR REQUEST; YOU ARE RESPONSIBLE FOR THE ACTIONS YOU APPROVE. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.

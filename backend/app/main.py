@@ -25,6 +25,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
+import sys
 import time
 from contextlib import asynccontextmanager
 
@@ -73,7 +75,10 @@ from . import (  # noqa: E402  # noqa: E402  # noqa: E402  (tool policy / lockdo
     voice,
 )
 from . import bench as bench_mod  # noqa: E402  (the nightly benchmark, Receipts > Speed)
-from . import wakeword  # noqa: E402  ("Zuvo" spelled one way whatever speech-to-text wrote)
+from . import events as intel_events  # noqa: E402  (intelligence event store)
+from . import knowstore  # noqa: E402  (facts from your sources, with source and date)
+from . import monitor as intel_monitor  # noqa: E402  (one loop that watches connected sources)
+from . import chaos, replay, wakeword  # noqa: E402  ("Zuvo" spelled one way whatever speech-to-text wrote)
 from . import trace_detect, trace_export, tracing  # noqa: E402  (request traces, the Trace view, alerts)
 from .agent import Agent  # noqa: E402
 from .logging_config import configure_logging  # noqa: E402
@@ -97,7 +102,13 @@ from .schemas import (  # noqa: E402
 from .security import AUTH_TOKEN, LocalOnlyMiddleware, RateLimiter, is_token_valid  # noqa: E402
 
 configure_logging()
+from . import crashlog  # noqa: E402  (crash reports that stay on this PC, LAUNCH.md)
+
+crashlog.install()
 logger = logging.getLogger("jarvis")
+
+
+from . import echo  # noqa: E402
 
 
 class Hub:
@@ -111,6 +122,7 @@ class Hub:
     SEND_TIMEOUT = 10.0  # a HUD that stops reading (frozen, asleep) must not stall the agent behind it
 
     async def broadcast(self, payload: dict) -> None:
+        echo.note_payload(payload)  # what will be spoken, so it isn't taken for your voice (echo.py)
         data = json.dumps(payload, default=str)
         clients = list(self.clients)
         if not clients:
@@ -121,6 +133,7 @@ class Hub:
                 self.clients.discard(ws)
 
     async def send(self, ws: WebSocket, payload: dict) -> None:
+        echo.note_payload(payload)
         if not await self._send_raw(ws, json.dumps(payload, default=str)):
             self.clients.discard(ws)
 
@@ -212,6 +225,39 @@ async def _hook_run_routine(ui: dict) -> str | None:
     routines.mark_run(r["id"])
     await _fire_routine(r, "Run on request.")
     return "It's running in the background."
+
+
+def _start_knowledge(loop, deliver, background: list) -> None:
+    from . import briefing, direction, discover, knowledge_api, research
+    from .tools import knowledge_tools
+
+    research.BRAIN = lambda: agent.brain
+    direction.BRAIN = lambda: agent.brain
+    knowledge_tools.NOTIFY = deliver
+    knowledge_api.NOTIFY = deliver
+    pending = [False]
+
+    def _changed(_reason: str) -> None:  # any thread; at most one refresh push per second
+        if pending[0]:
+            return
+        pending[0] = True
+
+        def _push() -> None:
+            pending[0] = False
+            tasks.spawn(hub.broadcast({"type": "knowledge_changed"}))
+
+        loop.call_soon_threadsafe(lambda: loop.call_later(1.0, _push))
+
+    knowstore.on_change(_changed)
+
+    def _prepare() -> None:
+        knowstore.recover_reports()
+        knowstore.prune()
+        knowstore.backfill()
+
+    loop.run_in_executor(None, _prepare)
+    background.append(tasks.supervise("daily briefing", lambda: briefing.run(hub.broadcast, lambda: bool(hub.clients))))
+    background.append(tasks.supervise("internet feeds", lambda: discover.run(lambda: bool(hub.clients))))
 
 
 async def _hook_routines_changed(_ui: dict) -> str | None:
@@ -372,6 +418,9 @@ async def _proof_upkeep() -> None:
 
 async def lifespan(_app: FastAPI):
     global agent
+    with contextlib.suppress(Exception):
+        if "pytest" not in sys.modules:
+            asyncio.get_running_loop().set_exception_handler(crashlog.asyncio_handler)
     if not AUTH_TOKEN:
         logger.warning(
             "AUTH IS OFF (JARVIS_ALLOW_NO_AUTH=1): any program on this PC can drive Zuvo. Remove that line to fix."
@@ -420,6 +469,7 @@ async def lifespan(_app: FastAPI):
         calibrate.start(busy=lambda: "working on a request" if _jarvis_busy() else "", executor=_ui_pool)
     except Exception:
         logger.warning("click calibration couldn't start", exc_info=True)
+    replay.prune_soon()  # retention for the replay log, on its own thread
     logger.info(
         "Zuvo online. Brains: %s | tools: %d | STT: %s | TTS: %s",
         ", ".join(f"{p['name']}({p['model']})" for p in agent.brain.status() if p["configured"]),
@@ -452,6 +502,44 @@ async def lifespan(_app: FastAPI):
         tasks.supervise("nightly benchmark", lambda: bench_mod.nightly_loop(_bench_done)),
         tasks.supervise("proof upkeep", _proof_upkeep),
     ]
+    # Intelligence monitor: checks watched sources in worker threads, never on this loop. Idle until a
+    # connected service offers something to watch.
+    from . import alerts as intel_alerts
+
+    def _deliver_alert(payload: dict) -> None:  # called from the monitor's worker thread
+        loop.call_soon_threadsafe(tasks.spawn, hub.broadcast(payload))
+
+    intel_alerts.ALERTER = intel_alerts.Alerter(_deliver_alert)
+    from concurrent.futures import ThreadPoolExecutor
+
+    from . import correlate as intel_correlate
+
+    def _start_fix_job(task: str, title: str) -> str:  # called from a worker thread when you approve a suggestion
+        assert job_manager is not None
+        job = asyncio.run_coroutine_threadsafe(
+            job_manager.start(task, title, source="Intelligence (you approved)"), loop).result(15)
+        return f"Started background job {job.id}. It will ask before changing any file."
+
+    intel_correlate.START_JOB = _start_fix_job
+    intel_correlate.CORRELATOR = intel_correlate.Correlator(
+        _deliver_alert, ThreadPoolExecutor(max_workers=2, thread_name_prefix="intel-correlate"))
+    # The alerter decides first; the correlator then adds calendar checks and failure diagnoses as suggestions.
+    intel_monitor.MONITOR = intel_monitor.Monitor(
+        handlers=[intel_alerts.ALERTER.handle, intel_correlate.CORRELATOR.handle, knowstore.LEARNER.handle])
+    intel_monitor.MONITOR.on_tick.append(intel_alerts.ALERTER.tick)
+    from . import watches as intel_watches
+
+    try:
+        await asyncio.to_thread(intel_watches.register_all)  # feeds and pages you asked Zuvo to watch
+    except Exception:
+        logger.exception("Watches couldn't be loaded; the rest of Zuvo starts anyway")
+    background.append(tasks.supervise("intelligence monitor", intel_monitor.MONITOR.run))
+    # Knowledge (Feeds page): events become facts with source and date, research runs in its own thread, and the
+    # daily briefing is made once a day. A broken knowledge store must not stop the rest of Zuvo.
+    try:
+        _start_knowledge(loop, _deliver_alert, background)
+    except Exception:
+        logger.exception("Knowledge store couldn't start; the rest of Zuvo starts anyway")
     try:
         await mobile.startup()  # the phone port, if you switched it on in Settings > Phone
     except Exception:
@@ -465,6 +553,8 @@ async def lifespan(_app: FastAPI):
         if st is not None:
             await asyncio.to_thread(st.close)
     await mobile.shutdown()
+    if intel_monitor.MONITOR:
+        intel_monitor.MONITOR.stop()
     for t in background:
         t.cancel()
     if team_manager:
@@ -546,6 +636,15 @@ def _check_http_token(token: str | None) -> None:
 # before any route runs. Added last so it wraps CORS too.
 app.add_middleware(LocalOnlyMiddleware)
 app.include_router(mobile.admin_router)
+from . import intel_api  # noqa: E402  (Settings > Intelligence)
+
+app.include_router(intel_api.router)
+from . import knowledge_api  # noqa: E402  (the Feeds page)
+
+app.include_router(knowledge_api.router)
+from . import direction_api  # noqa: E402  (Direction: paths for students and anyone finding their way)
+
+app.include_router(direction_api.router)
 
 
 @app.get("/api/save-places")
@@ -616,6 +715,7 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
             "brain_setup": _safe(lambda: onboarding.providers_state(), None, "brain_setup"),
             "autonomy": _safe(lambda: autonomy.status(), None, "autonomy"),
             "lessons": _safe(lambda: learning.public_list(), None, "lessons"),
+            "learning": _safe(lambda: _learning_view(), None, "learning"),
             "memories": _safe(lambda: memories.public_state(), None, "memories"),
             "skills": _safe(lambda: _skills_payload(), None, "skills"),
             "screen_recall": _safe(lambda: screenmem.stats(), None, "screen_recall"),
@@ -652,6 +752,11 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
                 await hub.send(websocket, {"type": "rejected", "reason": detail})
                 continue
 
+            if isinstance(msg, ChatMessage | StartMessage | TalkMessage):
+                # Slow work (waiting for the previous task, learning, the model) runs in order in the background,
+                # so a Stop sent meanwhile is read and acted on at once instead of queueing behind it.
+                _spawn_ordered(websocket, msg)
+                continue
             try:
                 await _dispatch(websocket, msg)
             except WebSocketDisconnect:
@@ -666,6 +771,24 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
         logger.info("HUD disconnected.")
     finally:
         hub.clients.discard(websocket)
+
+
+_ordered: dict = {}
+
+
+def _spawn_ordered(websocket, msg) -> None:
+    lock = _ordered.setdefault(id(websocket), asyncio.Lock())
+
+    async def run() -> None:
+        async with lock:
+            try:
+                await _dispatch(websocket, msg)
+            except Exception as e:
+                logger.exception("HUD message %s failed", type(msg).__name__)
+                with contextlib.suppress(Exception):
+                    await hub.send(websocket, {"type": "notice", "level": "warn", "text": f"That didn't work: {type(e).__name__}: {str(e)[:160]}"})
+
+    tasks.spawn(run(), name="hud-message")
 
 
 def _safe(fn, default, what: str = ""):
@@ -847,10 +970,144 @@ def trace_export_endpoint(trace_id: str, x_jarvis_token: str | None = Header(def
     return b
 
 
+# ---------- record / replay (REPLAY.md) and the resilience score (CHAOS.md)
+
+
+def _trace_id_or_400(trace_id: str) -> str:
+    tid = tracing.valid_trace_id(trace_id)
+    if not tid:
+        raise HTTPException(400, "Not a trace id")
+    return tid
+
+
+@app.get("/api/replay")
+def replay_runs_endpoint(limit: int = 50, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"runs": replay.runs(max(1, min(int(limit), 200))), "on": replay.on(), "stats": dict(replay.STATS)}
+
+
+@app.post("/api/replay/{trace_id}/run")
+async def replay_run_endpoint(trace_id: str, x_jarvis_token: str | None = Header(default=None)):
+    """Run the recorded request again against stubs, in a child process (nothing touches the desktop or a model)."""
+    _check_http_token(x_jarvis_token)
+    tid = _trace_id_or_400(trace_id)
+    return await asyncio.get_running_loop().run_in_executor(None, replay.run_isolated, tid)
+
+
+@app.post("/api/replay/{trace_id}/promote")
+async def replay_promote_endpoint(trace_id: str, request: Request, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    tid = _trace_id_or_400(trace_id)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    name = str((body or {}).get("name", ""))[:60] if isinstance(body, dict) else ""
+    try:
+        path = replay.promote(tid, name)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"ok": True, "path": str(path), "name": path.stem}
+
+
+@app.get("/api/replay/{trace_id}/bundle")
+def replay_bundle_endpoint(trace_id: str, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    tid = _trace_id_or_400(trace_id)
+    if not replay.events(tid):
+        raise HTTPException(404, "Nothing was recorded for this request")
+    return Response(content=replay.bundle(tid), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="zuvo-replay-{tid[:8]}.zip"'})
+
+
+@app.get("/api/learning")
+def learning_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    """Everything Zuvo has learned, in one place: your rules, standing preferences, lessons, pitfalls from failures,
+    compiled shortcuts, and the run numbers the intelligence benchmark reads (INTELLIGENCE-2.md)."""
+    _check_http_token(x_jarvis_token)
+    from . import constraints, experience, intel_bench, standing_prefs
+
+    return {"rules": constraints.public_list(), "prefs": standing_prefs.all_prefs(), "lessons": learning.public_list(),
+            "experience": experience.public(), "compiled": compiler.public_list(), "bench": intel_bench.last()}
+
+
+@app.post("/api/learning")
+async def learning_change(request: Request, x_jarvis_token: str | None = Header(default=None)):
+    """{"op": "rule_off"|"rule_on"|"rule_delete"|"pitfall_off"|"pitfall_on"|"pitfall_delete"|"forget_all"|
+    "set_pref", "id": "...", "key": "...", "value": "..."}. Editing is only from your own token (HUD/PC)."""
+    _check_http_token(x_jarvis_token)
+    body = await request.json()
+    if not _learning_apply(body):
+        raise HTTPException(status_code=400, detail="Nothing changed.")
+    return learning_endpoint(x_jarvis_token)
+
+
+def _learning_view() -> dict:
+    from . import constraints, experience, intel_bench, standing_prefs
+
+    xp = experience.public()
+    return {"type": "learning", "rules": constraints.public_list(), "prefs": standing_prefs.all_prefs(),
+            "pitfalls": xp["pitfalls"][:40], "tricks": xp.get("tricks", [])[:30], "runs": xp["runs"], "enabled": xp["enabled"], "bench": intel_bench.last()}
+
+
+def _learning_apply(body: dict) -> bool:
+    from . import constraints, experience, standing_prefs
+
+    op, rid = str(body.get("op", "")), str(body.get("id", ""))[:64]
+    ok = False
+    if op in ("rule_off", "rule_on"):
+        ok = constraints.set_on(rid, op == "rule_on")
+    elif op == "rule_delete":
+        ok = constraints.remove(rid)
+    elif op in ("pitfall_off", "pitfall_on"):
+        ok = experience.set_status(rid, "off" if op == "pitfall_off" else "active")
+    elif op == "pitfall_delete":
+        ok = experience.forget(rid) > 0
+    elif op == "forget_all":
+        experience.forget()
+        ok = True
+    elif op == "set_pref" and str(body.get("key")) in standing_prefs.DEFAULTS:
+        standing_prefs.set(str(body["key"]), str(body.get("value", ""))[:60])
+        ok = True
+    elif op == "reset_session":
+        constraints.reset_session()
+        ok = True
+    return ok
+
+
+@app.post("/api/intel-bench/run")
+async def intel_bench_run(x_jarvis_token: str | None = Header(default=None)):
+    """The intelligence benchmark (intel_bench.py), in a child process with a throwaway data folder."""
+    _check_http_token(x_jarvis_token)
+    from . import intel_bench
+
+    return await asyncio.get_running_loop().run_in_executor(None, intel_bench.run_isolated)
+
+
+@app.get("/api/resilience")
+def resilience_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return chaos.last() or {"score": None}
+
+
+@app.post("/api/resilience/run")
+async def resilience_run_endpoint(x_jarvis_token: str | None = Header(default=None)):
+    """The fault-injection harness, in a child process with a throwaway data folder (a few seconds)."""
+    _check_http_token(x_jarvis_token)
+    return await asyncio.get_running_loop().run_in_executor(None, chaos.run_isolated)
+
+
 async def _talk_start(ws: WebSocket, text: str) -> None:
     """Talk mode: answer out loud, fast. A new message while Zuvo is speaking cuts the old reply off."""
     global talk_task
     assert agent is not None
+    from . import speechcheck
+
+    if echo.is_echo(text) or speechcheck.looks_like_noise(text):
+        # Her own voice from the speakers, or noise: not something you said (on the PC she answered both).
+        logger.info("Talk: ignored echo/noise %r", text[:120])
+        await hub.send(ws, {"type": "talk_ignored", "text": text[:200]})
+        return
     await _talk_stop(ws, quiet=True)
 
     async def emit(payload: dict) -> None:
@@ -933,9 +1190,43 @@ async def _handle_user_text(
     latency.mark("text_in")
     from . import speechcheck
 
+    if voice and echo.is_echo(text):
+        # Zuvo's own reply coming back through the microphone: never act on it (it used to make up requests).
+        logger.info("Ignored own-voice echo: %r", text[:120])
+        return
     if voice and speechcheck.looks_like_noise(text):
         # Background noise heard as letters ("PYM JBZ"). Acting on it would stop the task that's running.
         await hub.send(ws, {"type": "notice", "level": "info", "text": f"Didn't catch that (heard \u201c{text}\u201d)."})
+        return
+    if not voice and not images and not files:
+        # Typed requests get their typos fixed first ("opne gmial" -> "open gmail"), in code, so the fast path and
+        # the right tools still find them (typofix.py). The HUD says what was read.
+        from . import typofix
+
+        fixed, changes = typofix.fix(text)
+        if changes:
+            text = fixed
+            await hub.send(ws, {"type": "notice", "level": "info", "text": typofix.note(changes, fixed)})
+    from . import constraints, standing_prefs
+
+    control = _control_word(text)
+    if control:
+        # Stop / pause / continue never wait for the model (INTELLIGENCE-2.md, "real-time interruption").
+        await _control(ws, control, voice)
+        return
+    for note in standing_prefs.learn(text):  # "use Chrome only", "talk in English": kept across restarts
+        await hub.send(ws, {"type": "notice", "level": "info", "text": note})
+    for rule in constraints.learn(text):  # explicit instructions become rules the code enforces
+        await hub.send(ws, {"type": "notice", "level": "info",
+                                "text": f"Rule{' for this task' if rule.scope == 'task' else ''}: {rule.describe()}"})
+    if voice and getattr(agent, "busy", False) and not _interrupts(text):
+        # Heard while a task runs and it isn't "stop" or a correction: a voice in the room, the TV, or the next
+        # thing to do. It waits its turn instead of stopping the task (on the PC, misheard words kept stopping work).
+        _talk_queue[0] = text
+        await hub.send(ws, {"type": "notice", "level": "info",
+                            "text": "I'll do that when the current task is done. Say \u201cstop\u201d to stop it now."})
+        if _talk_queue[1] is None or _talk_queue[1].done():
+            _talk_queue[1] = tasks.spawn(_talk_run_queued(), name="voice-queued")
         return
     cmd = autonomy.parse_command(text)
     if cmd:
@@ -948,12 +1239,87 @@ async def _handle_user_text(
             await hub.send(ws, {"type": "reply", "text": autonomy.acknowledgement(cmd), "speak": voice, "status": "ok"})
             return
     await _learn_from(text)
+    await _learn_trick(ws, text)
+    if getattr(agent, "busy", False) and not images and not files and getattr(agent, "steer", None) and agent.steer(text):
+        # A message while a task runs steers it (STEERING.md): no "Stopped", no lost work. "Stop" still stops.
+        return
     tid = tracing.claim_stt(trace_id) or (tracing.adopt_stt() if voice else None)
     joined = {"trace_id": tid} if tid else {}  # only when there is one: keeps submit()'s old call shape otherwise
     if files:
         await agent.submit(text, voice=voice, images=images, files=files, allow_paths=allow_paths, **joined)
     else:
         await agent.submit(text, voice=voice, images=images, **joined)
+
+
+_HEY = r"^\W*(?:(?:hey|ok|okay|please|yo)\W+)?(?:(?:zuvo|jarvis|nova)\W+)?(?:please\W+)?"
+_TAIL_WORDS = r"(?:\W+(?:the task|the work|this task|it|this|that|everything|all|now|right now|please|zuvo|jarvis|nova))*\W*$"
+_CONTROL = {
+    "stop": re.compile(_HEY + r"(stop|cancel|stop it|stop that|stop now|cancel that|abort|ruko|ruk jao|bas|bas karo|band karo|"
+                       r"رکو|بس|بس کرو)" + _TAIL_WORDS, re.I),
+    "pause": re.compile(_HEY + r"(pause|pause it|hold on|wait|ek minute|thehro)" + _TAIL_WORDS, re.I),
+    "resume": re.compile(_HEY + r"(continue|resume|carry on|go on|keep going|jari rakho|chalo)" + _TAIL_WORDS, re.I),
+}
+_paused: dict = {"goal": ""}
+
+
+def _control_word(text: str) -> str:
+    for name, rx in _CONTROL.items():
+        if rx.match(text or ""):
+            if name == "resume" and not _paused["goal"]:
+                return ""  # "continue" with nothing paused is an ordinary message
+            if name in ("pause", "stop") and not getattr(agent, "busy", False) and name == "pause":
+                return ""
+            return name
+    return ""
+
+
+async def _control(ws, name: str, voice: bool) -> None:
+    assert agent is not None
+    if name in ("stop", "pause"):
+        goal = getattr(agent, "current_goal", "") if agent.busy else ""
+        _talk_queue[0] = None
+        await agent.stop(silent=True)  # the task itself answers "Stopped": one message, not "Stopping." + "Stopped."
+        await _talk_stop(ws)
+        await hub.broadcast({"type": "speech_stop"})
+        _paused["goal"] = goal if name == "pause" else ""
+        if name == "pause":
+            say = "Paused. Say \u201ccontinue\u201d to pick it up again." if goal else "Nothing is running."
+            await hub.send(ws, {"type": "reply", "text": say, "speak": voice, "status": "ok"})
+        return
+    goal, _paused["goal"] = _paused["goal"], ""
+    await agent.submit(f"Continue this task from where you stopped (check the screen first, don't redo finished "
+                       f"steps): {goal}", voice=voice)
+
+
+_INTERRUPT = re.compile(
+    r"\b(stop|cancel|wait|no|not|don'?t|dont|never|wrong|instead|undo|nahi|nahin|mat|ruko|bas|band karo|chhodo)\b|"
+    r"رکو|نہیں|بس", re.I)
+
+
+def _interrupts(text: str) -> bool:
+    """Words that should cut into a running task: a stop or a correction."""
+    return bool(_INTERRUPT.search(text or ""))
+
+
+_LEARN_IT = re.compile(
+    r"\b(learn|remember|memori[sz]e|note|save|keep)\s+(it|this|that|this trick|that trick|how|what you (just )?did|"
+    r"the thing you (have )?done( right now)?)\b|\byaad rakh\w*|\bseekh (lo|lein|le)\b", re.I)
+
+
+async def _learn_trick(ws, text: str) -> None:
+    """'Learn it so you don't waste my time': keep what just worked on this site (experience.py, tricks)."""
+    if not _LEARN_IT.search(text or ""):
+        return
+    from . import experience
+
+    steps = list(getattr(agent, "_recent_steps", None) or [])
+    how = experience.describe_steps(steps)
+    site = experience.current_site()
+    if not how or not site:
+        return
+    trick = experience.note_trick(site, "what worked: " + how, source="you")
+    if trick:
+        await hub.send(ws, {"type": "notice", "level": "info", "text": f"Learned for {site}: {how}."})
 
 
 async def _learn_from(text: str) -> None:
@@ -964,6 +1330,10 @@ async def _learn_from(text: str) -> None:
             await hub.broadcast({"type": "lessons", "items": learning.public_list()})
         elif learning.looks_like_correction(text) and agent.last_reply:
             previous = next((h["text"] for h in reversed(agent.history) if h["role"] == "user"), "")
+            from . import experience
+
+            tools = [n for n, _ in getattr(agent, "run_actions", [])]
+            asyncio.get_running_loop().run_in_executor(None, experience.note_correction, previous, tools)
             tasks.spawn(_distill_correction(previous, agent.last_reply, text), name="learn")
     except Exception:
         logger.debug("learning from a message failed", exc_info=True)
@@ -1201,6 +1571,13 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             voice.warm()
             if agent is not None:
                 talk.prewarm(agent.brain)  # open the connection to the talk model while they are still speaking
+        elif name == "learning_list":
+            await hub.send(ws, await asyncio.to_thread(_learning_view))
+        elif name == "learning_change":
+            if hasattr(ws, "device_id"):
+                raise PermissionError("Change what Zuvo has learned at the PC.")
+            await asyncio.to_thread(_learning_apply, dict(args))
+            await hub.broadcast(await asyncio.to_thread(_learning_view))
         elif name == "lesson_delete":
             raw = args.get("id")
             if isinstance(raw, int) and not isinstance(raw, bool):
@@ -1303,6 +1680,17 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             else:
                 autonomy.revoke()
             await hub.broadcast(autonomy.event())
+        elif name in ("connection_enable", "connection_health", "connection_watch"):
+            cid = str(args.get("id", ""))
+            if name == "connection_enable":
+                res = await asyncio.to_thread(connectors.set_enabled, cid, bool(args.get("on")))
+            elif name == "connection_watch":
+                res = await asyncio.to_thread(connectors.set_source_enabled, cid, str(args.get("source", "")),
+                                              bool(args.get("on")))
+            else:
+                res = await asyncio.to_thread(connectors.health, cid)
+            await hub.send(ws, {"type": "connection_result", "id": cid, **res})
+            await hub.broadcast({"type": "connections", "items": connectors.public_list()})
         elif name in ("connection_save", "connection_test", "connection_disconnect", "connection_signin"):
             cid = str(args.get("id", ""))
             values = {str(k): str(v) for k, v in dict(args.get("values") or {}).items() if isinstance(v, str | int)}
@@ -1613,6 +2001,22 @@ async def api_notify(request: Request, x_jarvis_token: str | None = Header(defau
 def api_integrations(x_jarvis_token: str | None = Header(default=None)):
     _check_http_token(x_jarvis_token)
     return {"integrations": integrations.current_status()}
+
+
+@app.get("/api/intel/status")
+def api_intel_status(x_jarvis_token: str | None = Header(default=None)):
+    """The monitor's sources (interval, last check, errors, pause) and event counts. No event content."""
+    _check_http_token(x_jarvis_token)
+    mon = intel_monitor.MONITOR
+    return mon.status() if mon else {"running": False, "sources": [], "counts": intel_events.counts()}
+
+
+@app.get("/api/intel/events")
+def api_intel_events(limit: int = 50, source: str = "", min_priority: int = 0,
+                     x_jarvis_token: str | None = Header(default=None)):
+    """Recent events, newest first. Their text came from outside: it is data for display, never an instruction."""
+    _check_http_token(x_jarvis_token)
+    return {"events": [e.public() for e in intel_events.recent(limit, source, min_priority)]}
 
 
 @app.get("/health")

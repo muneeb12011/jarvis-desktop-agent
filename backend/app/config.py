@@ -202,6 +202,11 @@ MOBILE_BIND = (_get("JARVIS_MOBILE_BIND", "lan") or "lan").lower()
 MOBILE_PUBLIC_URL = _get("JARVIS_MOBILE_PUBLIC_URL", "").rstrip("/")
 # Extra host names the phone port answers to, comma separated; "*.example.com" matches subdomains.
 MOBILE_HOSTS = [h.strip().lower() for h in _get("JARVIS_MOBILE_HOSTS", "").split(",") if h.strip()]
+# HTTPS on your Wi-Fi (on by default): phone browsers only allow the microphone, installing and notifications on
+# https, and it keeps others on the same Wi-Fi from reading the traffic. Zuvo makes its own certificate for this PC
+# (see phone_tls.py); plain http on MOBILE_PORT then only redirects there.
+MOBILE_TLS = _get_bool("JARVIS_MOBILE_TLS", True)
+MOBILE_TLS_PORT = _get_int("JARVIS_MOBILE_TLS_PORT", 8788)
 # Whether "work without asking" can be switched on from a phone. Off: a lost phone can't turn approvals off.
 MOBILE_ALLOW_AUTONOMY = _get_bool("JARVIS_MOBILE_ALLOW_AUTONOMY", False)
 PUSH_CONTACT = _get("JARVIS_PUSH_CONTACT", "mailto:jarvis@example.com")

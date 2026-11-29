@@ -124,7 +124,8 @@ def test_scope_blocks_other_apps_tabs_and_launches(window):
     ]
     for name, args in deny:
         d = _decide(name, args, user=user)
-        assert d.action == "deny" and d.rule == "capability.scope", (name, d)
+        # Scope lock (SCOPE-LOCK.md): refused, or held for your approval card (never just done).
+        assert (d.action == "deny" and d.rule == "capability.scope") or (d.rule == "scope.extend" and d.extend), (name, d)
     assert _decide("press_keys", {"keys": ["pagedown"]}, user=user).action == "allow"
     assert _decide("click", {"x": 10, "y": 10}, user=user).action == "allow"
     window["w"] = WHATSAPP  # the window in front changed under us
@@ -137,7 +138,7 @@ def test_scope_blocks_clicking_another_tab(window, monkeypatch):
 
     monkeypatch.setitem(screen.STATE, "elements", [Element(3, "Claude", "TabItem", (0, 0, 10, 10)), Element(4, "Send", "Button", (0, 0, 10, 10))])
     user = "only this chrome page"
-    assert _decide("click_element", {"id": 3}, user=user).action == "deny"
+    assert _decide("click_element", {"id": 3}, user=user).rule in ("capability.scope", "scope.extend")
     assert _decide("click_element", {"id": 4}, user=user).action != "deny"
 
 

@@ -152,12 +152,16 @@ def test_an_english_only_whisper_model_is_not_used_for_urdu(monkeypatch):
 
 def env_result(**env):
     code = (
+        # The developer's own backend/.env must not decide what the defaults are (it did on the PC).
+        "import dotenv; dotenv.load_dotenv = lambda *a, **k: False; "
         "from app import config; print(config.LANGUAGE, config.WHISPER_MODEL, config.TTS_VOICE, repr(config.address()))"
     )
     out = subprocess.run(
         [sys.executable, "-c", code],
         cwd=BACKEND,
-        env={**os.environ, "JARVIS_DATA_DIR": str(BACKEND / "tests"), **env},
+        # conftest already loaded backend/.env into os.environ, so its JARVIS_* keys are dropped here too.
+        env={**{k: v for k, v in os.environ.items() if not k.startswith("JARVIS_")},
+             "JARVIS_DATA_DIR": str(BACKEND / "tests"), **env},
         capture_output=True,
         text=True,
         check=True,

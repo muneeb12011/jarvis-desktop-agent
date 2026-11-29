@@ -86,8 +86,14 @@ class TraceStore:
         # WAL is a property of the file (set once in _create), so connecting never needs the exclusive lock that
         # switching journal modes takes: other processes writing at the same moment can't make a connect fail.
         con = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
-        con.execute("PRAGMA busy_timeout=5000")
-        con.execute("PRAGMA synchronous=NORMAL")
+        try:
+            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            # A damaged file fails here. Close it, or Windows keeps the file locked and moving it aside fails
+            # (WinError 32), so the trace store never starts (found on the PC, 2026-11-29).
+            con.close()
+            raise
         return con
 
     def _create(self, con: sqlite3.Connection) -> None:
@@ -429,12 +435,28 @@ class TraceStore:
                 if removed:
                     con.execute("PRAGMA incremental_vacuum").fetchall()  # each row is one step: fetch them all
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    self._shrink(con)
             finally:
                 con.close()
         except Exception:
             logger.debug("trace prune failed", exc_info=True)
         self._stats["pruned"] += removed
         return removed
+
+    def _shrink(self, con: sqlite3.Connection) -> None:
+        """If the file on disk is still well over the cap (seen on Windows: incremental vacuum freed the pages
+        but the file kept its size), run one full VACUUM."""
+        try:
+            on_disk = os.path.getsize(self.path)
+        except OSError:
+            return
+        if on_disk <= self.max_bytes * 1.2:
+            return
+        try:
+            con.execute("VACUUM")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception as e:
+            logger.warning("trace store: could not shrink %s (%s: %s)", self.path.name, e.__class__.__name__, e)
 
     @staticmethod
     def _used(con: sqlite3.Connection) -> int:

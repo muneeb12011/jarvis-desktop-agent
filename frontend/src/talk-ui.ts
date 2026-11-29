@@ -185,6 +185,7 @@ function talkHandle(m: any): boolean {
     case "talk_chunk": {
       if (!talkUi.accept) return true; // a late piece of a reply you already talked over
       talkCancelFiller();
+      noteSaid(String(m.text ?? "")); // her own words coming back through the mic are ignored (echo-guard.ts)
       if (m.stream && m.audio) {
         const st: TalkStream = { parts: [talkBytes(m.audio)], final: false, wake: null };
         talkUi.streams.set(Number(m.seq), st);
@@ -218,6 +219,12 @@ function talkHandle(m: any): boolean {
     case "language":
       talkSetLanguage(String(m.lang ?? "en"));
       if (m.ok === false) addMsg("error", "I couldn't switch the listening language.");
+      return true;
+    case "talk_ignored":
+      // The server heard only her own voice or noise in that clip: back to listening, nothing was asked.
+      talkCancelFiller();
+      talkUi.done = true;
+      talkAfterReply();
       return true;
     case "talk_error":
       talkCancelFiller();

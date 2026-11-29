@@ -31,6 +31,7 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.reconnect = reconnect  # the key/token is bad: the fix is in Settings > Connections
+        self.retry_after = 0.0  # seconds the service asked us to wait (429 / rate-limit reset); 0 = it didn't say
 
 
 def _service_message(body: Any) -> str:
@@ -98,7 +99,10 @@ class Api:
         headers: dict | None = None,
         auth: bool = True,
         raw: bool = False,
+        meta: dict | None = None,
     ) -> Any:
+        """meta: pass a dict to get the response's status and headers back in it (conditional requests: send
+        If-None-Match / If-Modified-Since in headers; a 304 returns {} (or b"" raw) with meta["status"] == 304)."""
         method = method.upper()
         url = self.url(path)
         if not url.startswith("https://") and not url.startswith("http://127.0.0.1"):
@@ -135,6 +139,9 @@ class Api:
             if len(body_bytes) > MAX_BYTES:
                 body_bytes = body_bytes[:MAX_BYTES]
             status = resp.status_code
+            if meta is not None:
+                meta["status"] = status
+                meta["headers"] = {k.lower(): v for k, v in resp.headers.items()}
             if status in _RETRY_STATUS and attempt < 3 and (safe_to_retry or status == 429):
                 wait = _retry_after(resp.headers.get("Retry-After"), attempt)
                 time.sleep(wait)
@@ -142,12 +149,12 @@ class Api:
             if status == 401 and auth and not refreshed and self.on_unauthorized and self.on_unauthorized():
                 refreshed = True
                 continue
-            if raw:
-                if status >= 400:
-                    raise _error(self.service, status, body_bytes)
-                return body_bytes
             if status >= 400:
-                raise _error(self.service, status, body_bytes)
+                err = _error(self.service, status, body_bytes)
+                err.retry_after = rate_wait(status, resp.headers)
+                raise err
+            if raw:
+                return body_bytes
             if not body_bytes.strip():
                 return {}
             try:
@@ -166,6 +173,34 @@ class Api:
 
     def put(self, path: str, body: Any = None, **kw) -> Any:
         return self.request("PUT", path, json_body=body, **kw)
+
+
+def rate_wait(status: int, headers: Any, now: float | None = None) -> float:
+    """How long a service asked us to back off: Retry-After (seconds or HTTP date) on 429/503, or the reset time of
+    an exhausted rate limit (GitHub sends 403/429 with X-RateLimit-Remaining: 0). 0 when it said nothing. Capped at
+    one hour so a bad header can't park a monitor for days."""
+    now = time.time() if now is None else now
+    get = getattr(headers, "get", lambda _k, _d=None: None)
+    wait = 0.0
+    ra = get("Retry-After")
+    if ra and status in (429, 503, 403):
+        try:
+            wait = float(ra)
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+
+                wait = parsedate_to_datetime(ra).timestamp() - now
+            except (TypeError, ValueError):
+                wait = 0.0
+    if not wait and status in (403, 429) and str(get("X-RateLimit-Remaining", "")) == "0":
+        try:
+            wait = float(get("X-RateLimit-Reset", 0)) - now
+        except ValueError:
+            wait = 0.0
+    if not wait and status == 429:
+        wait = 60.0
+    return max(0.0, min(3600.0, wait))
 
 
 def _retry_after(value: str | None, attempt: int) -> float:
