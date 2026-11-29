@@ -281,6 +281,20 @@ def test_forget_fact_used_by_undo_is_never_fuzzy():
     assert len(texts()) == 1
 
 
+def test_forget_has_no_wildcards_github_issue_1():
+    """GitHub issue #1: "%", "_" or an empty query used to match (and delete) every fact through LIKE."""
+    memories.remember("User's home_wifi password hint is the cat's name")
+    memories.remember("User's home wifi router is in the hall")
+    memories.remember("User's homeXwifi is a typo test")
+    # "_" is a plain character, not "any character": only the one memory that really has "home_wifi" goes.
+    assert memory.forget_fact("home_wifi") == ["User's home_wifi password hint is the cat's name"]
+    assert len(texts()) == 2
+    for q in ("%", "_", "", "   ", "%%"):
+        assert memory.forget_fact(q) == [], q
+        assert memories.forget(q) == [], q
+    assert len(texts()) == 2
+
+
 def test_edit_and_pin():
     saved = memories.remember("User wakes up at 7")
     m = memories.update(saved.id, text="User wakes up at 6:30", pinned=True)

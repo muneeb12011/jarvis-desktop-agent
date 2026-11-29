@@ -109,3 +109,9 @@ backend/sent_keys.json
 backend/experience.json
 backend/calibration.json
 *.tgz
+
+backend/mobile.json
+backend/sent_keys.json
+backend/experience.json
+backend/calibration.json
+*.tgz
