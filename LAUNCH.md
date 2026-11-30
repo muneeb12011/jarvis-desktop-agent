@@ -68,7 +68,7 @@ files. The full updater above is still the path for HUD changes, new packages an
    individual developers in the USA and Canada. Elsewhere, buy an OV code-signing certificate from SSL.com
    (eSigner, cloud), Certum (SimplySign) or Sectigo. Then set `ZUVO_SIGN_CMD` or `ZUVO_CERT_NAME` as their
    instructions say. SmartScreen warnings fade as the signed installer builds a reputation.
-2. **Publish releases** on GitHub (`muneeb12011/jarvis-desktop-agent`). Upload the `.exe`, `.blockmap` and
+2. **Publish releases** on GitHub (`muneeb12011/zuvo`). Upload the `.exe`, `.blockmap` and
    `latest.yml` from `frontend\release`. Installed copies update themselves from there. To use a different
    repo, change `publish` in `frontend/package.json`.
 3. **Decide the license.** `LICENSE` is "all rights reserved, free to use". For open source, swap in MIT or
