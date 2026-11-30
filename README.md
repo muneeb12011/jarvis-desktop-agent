@@ -18,6 +18,12 @@
 **[Guide](GUIDE.md)** ·
 **[Privacy](PRIVACY.md)**
 
+<br>
+
+<a href="docs/media/zuvo-promo.mp4"><img src="docs/media/zuvo-promo-preview.gif" alt="Zuvo at work: chasing overdue invoices across Excel and Gmail, refusing orders hidden in a web page, fixing a failing build from a phone request, then checking the result before it says done." width="100%"></a>
+
+<sub><b><a href="docs/media/zuvo-promo.mp4">▶ Watch the full 57-second video with sound</a></b></sub>
+
 </div>
 
 ---
