@@ -4,13 +4,13 @@
 
 <br>
 
-[![Download](https://img.shields.io/github/v/release/muneeb12011/jarvis-desktop-agent?label=download&style=for-the-badge&color=c8f53a&labelColor=11140f)](https://github.com/muneeb12011/jarvis-desktop-agent/releases/latest)
+[![Download](https://img.shields.io/github/v/release/muneeb12011/zuvo?label=download&style=for-the-badge&color=c8f53a&labelColor=11140f)](https://github.com/muneeb12011/zuvo/releases/latest)
 ![Beta](https://img.shields.io/badge/status-public%20beta-ff9a3c?style=for-the-badge&labelColor=11140f)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-c8f53a?style=for-the-badge&labelColor=11140f)
 ![Tests](https://img.shields.io/badge/tests-1%2C700%2B%20passing-c8f53a?style=for-the-badge&labelColor=11140f)
 ![Red team](https://img.shields.io/badge/injection%20attacks%20blocked-66%2F66-ff9a3c?style=for-the-badge&labelColor=11140f)
 
-**[Download](https://github.com/muneeb12011/jarvis-desktop-agent/releases/latest)** ·
+**[Download](https://github.com/muneeb12011/zuvo/releases/latest)** ·
 **[See it work](#see-it-work)** ·
 **[How it's built](#how-its-built)** ·
 **[Safety](#safety-is-enforced-in-code)** ·
@@ -22,7 +22,7 @@
 
 ---
 
-> **Zuvo 4.0 is in public beta.** It works, it is tested (1,700+ automated tests), and it is still being proven on more PCs. Expect rough edges and [report them](https://github.com/muneeb12011/jarvis-desktop-agent/issues).
+> **Zuvo 4.0 is in public beta.** It works, it is tested (1,700+ automated tests), and it is still being proven on more PCs. Expect rough edges and [report them](https://github.com/muneeb12011/zuvo/issues).
 
 Most assistants answer questions. **Zuvo finishes the job.** It is a voice-first agent that sees your screen,
 drives the mouse and keyboard, works in Chrome, reads and writes your email, runs code, and reports back, in
@@ -202,7 +202,7 @@ An agent that can use your computer needs limits it can't talk its way out of.
 
 ## Install
 
-1. Download **`Zuvo-Setup-<version>.exe`** from the [latest release](https://github.com/muneeb12011/jarvis-desktop-agent/releases/latest)
+1. Download **`Zuvo-Setup-<version>.exe`** from the [latest release](https://github.com/muneeb12011/zuvo/releases/latest)
    and run it. It updates itself after that.
    The beta installer isn't code-signed yet, so Windows may show **"Windows protected your PC"**. Click
    **More info**, then **Run anyway**.
@@ -218,8 +218,8 @@ minutes.
 <summary><b>From source</b></summary>
 
 ```powershell
-git clone https://github.com/muneeb12011/jarvis-desktop-agent.git
-cd jarvis-desktop-agent
+git clone https://github.com/muneeb12011/zuvo.git
+cd zuvo
 setup-jarvis.bat      # once: installs everything (log: setup.log)
 start-jarvis.bat      # starts Zuvo; also restarts it
 build-installer.cmd   # builds frontend\release\Zuvo-Setup-<version>.exe (signed if a certificate is set, see LAUNCH.md)
