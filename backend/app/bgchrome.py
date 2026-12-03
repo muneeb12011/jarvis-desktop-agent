@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -86,7 +87,7 @@ def start() -> int:
             return port
         from . import chrome
 
-        exe = chrome.chrome_exe() if IS_WINDOWS else None
+        exe = chrome.chrome_exe()
         if not exe:
             raise WebError("I couldn't find Chrome on this PC, so background web work isn't possible.")
         try:
@@ -97,7 +98,14 @@ def start() -> int:
                 f"--user-data-dir={profile()}", "--no-first-run", "--no-default-browser-check", "--start-minimized",
                 "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
                 "--disable-background-timer-throttling", "--window-size=1280,900", "about:blank"]
-        kw: dict = {}
+        if not IS_WINDOWS:
+            from . import platforms
+
+            if not platforms.machine().has_screen:
+                args.insert(1, "--headless=new")  # a server or a Linux PC with no desktop: no window to show
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                args.insert(1, "--no-sandbox")  # Chrome refuses to run as root otherwise
+        kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}  # Chrome's own log noise
         if IS_WINDOWS:
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW

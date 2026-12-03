@@ -18,7 +18,7 @@ NOT VERIFIED ON REAL PC. Built and tested in the cloud from your session log of 
   `excel.new`, `powerpoint.new`, `docs.new`, `sheets.new` in your Chrome.
 - Saved in `backend/standing_prefs.json`, so a restart keeps it. Saying "use Chrome only" / "don't use this
   browser" turns it on; "any browser is fine" turns it off. `JARVIS_BROWSER=any` in `.env` also turns it off.
-- Chrome profile: "open the muneeb chrome" saves the profile name, and Zuvo passes `--profile-directory` for it
+- Chrome profile: "open the sam chrome" saves the profile name, and Zuvo passes `--profile-directory` for it
   (looked up in Chrome's Local State). `JARVIS_CHROME_PROFILE=Profile 1` or a name works in `.env` too.
 
 **Replies stay pure**

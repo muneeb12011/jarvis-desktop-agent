@@ -18,19 +18,41 @@ function learnEl(tag: string, cls: string, text = ""): HTMLElement {
   return e;
 }
 
-function learnButton(label: string, op: string, id: string): HTMLButtonElement {
-  const b = learnEl("button", "lessonForget", label) as HTMLButtonElement;
+function learnButton(label: string, op: string, ids: string | string[], danger = false): HTMLButtonElement {
+  const b = learnEl("button", "learnBtn" + (danger ? " danger" : ""), label) as HTMLButtonElement;
   b.type = "button";
-  b.addEventListener("click", () => hudAction("learning_change", { op, id }));
+  const all = Array.isArray(ids) ? ids : [ids];
+  b.addEventListener("click", () => { for (const id of all) hudAction("learning_change", { op, id }); });
   return b;
 }
 
 function learnRow(text: string, meta: string, buttons: HTMLElement[], off = false): HTMLLIElement {
-  const li = learnEl("li", "lesson" + (off ? " learnOff" : "")) as HTMLLIElement;
+  const li = learnEl("li", "lesson learnRow" + (off ? " learnOff" : "")) as HTMLLIElement;
   const body = learnEl("div", "learnBody");
   body.append(learnEl("span", "lessonText", text), learnEl("span", "lessonMeta", meta));
-  li.append(body, ...buttons);
+  const acts = learnEl("div", "learnActs");
+  acts.append(...buttons);
+  li.append(body, acts);
   return li;
+}
+
+/** The same lesson learned several times (one per failure kind or run) shows once, with the counts added up. */
+interface LearnMerged { ids: string[]; first: LearnPitfall; count: number; shown: number; recurred: number; status: string }
+const learnRank: Record<string, number> = { active: 0, watching: 1, "not helping": 2, off: 3 };
+
+function learnMerge(pits: LearnPitfall[]): LearnMerged[] {
+  const by = new Map<string, LearnMerged>();
+  for (const p of pits) {
+    const key = `${p.tool}|${(p.alternative || p.example || "").trim().toLowerCase()}`;
+    const m = by.get(key);
+    if (!m) { by.set(key, { ids: [p.id], first: p, count: p.count || 0, shown: p.shown || 0, recurred: p.recurred || 0, status: p.status }); continue; }
+    m.ids.push(p.id);
+    m.count += p.count || 0;
+    m.shown += p.shown || 0;
+    m.recurred += p.recurred || 0;
+    if ((learnRank[p.status] ?? 9) < (learnRank[m.status] ?? 9)) m.status = p.status;
+  }
+  return [...by.values()];
 }
 
 /** Called by the renderer with the backend's view (on connect, and whenever something changes). */
@@ -43,19 +65,25 @@ function renderLearning(v?: LearnView | null) {
   const scope: Record<string, string> = { always: "always", session: "until restart", task: "this task" };
   rules.replaceChildren(...(v.rules ?? []).map((r) => learnRow(
     r.text, `${scope[r.scope] ?? r.scope}${r.blocked ? ` · stopped ${r.blocked} wrong step${r.blocked > 1 ? "s" : ""}` : ""}`,
-    [learnButton(r.on ? "Off" : "On", r.on ? "rule_off" : "rule_on", r.id), learnButton("Delete", "rule_delete", r.id)], !r.on)));
+    [learnButton(r.on ? "Off" : "On", r.on ? "rule_off" : "rule_on", r.id), learnButton("Delete", "rule_delete", r.id, true)], !r.on)));
   if (!rules.children.length) rules.append(learnEl("li", "hint", "No rules yet. Say things like “use Chrome only” or “never open Edge”."));
   const status: Record<string, string> = { active: "in use", watching: "seen once", "not helping": "retired: didn't help", off: "off" };
-  pits.replaceChildren(...(v.pitfalls ?? []).slice(0, 20).map((p) => learnRow(
-    `${p.tool}: ${p.alternative || p.example}`,
-    `${p.class.replace("_", " ")} · failed ${p.count}× · ${status[p.status] ?? p.status}${p.shown ? ` · shown ${p.shown}, recurred ${p.recurred}` : ""}`,
-    [learnButton(p.status === "off" ? "On" : "Off", p.status === "off" ? "pitfall_on" : "pitfall_off", p.id), learnButton("Delete", "pitfall_delete", p.id)],
-    p.status === "off" || p.status === "not helping")));
+  pits.replaceChildren(...learnMerge(v.pitfalls ?? []).slice(0, 20).map((m) => learnRow(
+    `${m.first.tool}: ${m.first.alternative || m.first.example}`,
+    `${m.first.class.replace("_", " ")} · failed ${m.count}× · ${status[m.status] ?? m.status}${m.shown ? ` · shown ${m.shown}, recurred ${m.recurred}` : ""}${m.ids.length > 1 ? ` · learned ${m.ids.length} times` : ""}`,
+    [learnButton(m.status === "off" ? "On" : "Off", m.status === "off" ? "pitfall_on" : "pitfall_off", m.ids), learnButton("Delete", "pitfall_delete", m.ids, true)],
+    m.status === "off" || m.status === "not helping")));
   // What works on a site (Tab+Enter to send on LinkedIn): listed first, with the same On/Off and Delete.
-  pits.prepend(...(v.tricks ?? []).slice(0, 20).map((t) => learnRow(
+  const tricks = new Map<string, { t: LearnTrick; ids: string[]; count: number }>();
+  for (const t of v.tricks ?? []) {
+    const key = `${t.site}|${t.how.trim().toLowerCase()}`;
+    const m = tricks.get(key);
+    if (m) { m.ids.push(t.id); m.count += t.count || 0; } else tricks.set(key, { t, ids: [t.id], count: t.count || 0 });
+  }
+  pits.prepend(...[...tricks.values()].slice(0, 20).map(({ t, ids, count }) => learnRow(
     `On ${t.site}: ${t.how}`,
-    `${t.source === "you" ? "you taught me" : "seen working"} · used ${t.count}×${t.status === "off" ? " · off" : ""}`,
-    [learnButton(t.status === "off" ? "On" : "Off", t.status === "off" ? "pitfall_on" : "pitfall_off", t.id), learnButton("Delete", "pitfall_delete", t.id)],
+    `${t.source === "you" ? "you taught me" : "seen working"} · used ${count}×${t.status === "off" ? " · off" : ""}`,
+    [learnButton(t.status === "off" ? "On" : "Off", t.status === "off" ? "pitfall_on" : "pitfall_off", ids), learnButton("Delete", "pitfall_delete", ids, true)],
     t.status === "off")));
   if (!pits.children.length) pits.append(learnEl("li", "hint", "Nothing learned from failures yet."));
   if (toggle) toggle.checked = v.enabled !== false;

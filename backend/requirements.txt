@@ -39,3 +39,9 @@ cryptography>=42
 
 # Proof of work: the shadow browser rehearses web forms with nothing sent (uses the installed Edge, no download).
 playwright>=1.47
+
+# Office & sales (OFFICE-SALES.md): native Excel, Word and PDF files, PDF tables.
+openpyxl>=3.1
+python-docx>=1.1
+reportlab>=4.0
+pdfplumber>=0.11

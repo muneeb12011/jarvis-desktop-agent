@@ -84,3 +84,18 @@ files. The full updater above is still the path for HUD changes, new packages an
    - [ ] Quit Zuvo, start it again, and check that memories are still there.
    - [ ] Install the next version over it: data is kept and the update notice shows.
 5. **Small private beta** (10 to 20 people), then a public release.
+
+## Hot patches for the HUD (from 4.0.0-beta.2)
+
+From the 4.0.0-beta.2 installer on, a hot patch can also carry the HUD's page files (renderer, Settings, styles),
+not only the backend. Build the HUD first (`cd frontend && npm run build`), then run `python tools\make_patch.py`
+as before: it picks up changed `frontend/src` files, ships their built `frontend/dist` copies (installed at
+`resources/app/dist`), and refuses to run if a built file is older than its source. A patch with HUD files is only
+marked good once the patched HUD connects; if it doesn't within two minutes, the old files go back.
+
+Still needs a new installer: the Electron main process (main.js, preload.js, runtime.js, setup-page.js), new Python
+packages (requirements*.txt), Electron itself, and the installer. Copies on 4.0.0-beta.1 only accept backend patches.
+
+## Privacy gate (every release)
+
+No release, installer or hot patch goes out unless `python tools/privacy_scan.py --identity` passes on the source and the build. The installer build runs it on the packed app by itself (frontend/privacy-gate.js) and tools/make_patch.py runs it on every patch; a finding stops the build. Put words that identify you in `~/.zuvo/privacy-terms.txt` (one per line, outside the repo) so they are checked too. Never put personal values in `.privacy-allow`: it is public.

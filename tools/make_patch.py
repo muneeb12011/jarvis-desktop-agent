@@ -38,6 +38,32 @@ KEY = Path.home() / ".zuvo" / "patch_signing_key.pem"
 PUB = ROOT / "backend" / "app" / "patch_pubkey.txt"
 OUT = ROOT / "release-patch"
 ALLOWED = re.compile(r"^backend/(app|evals)/[\w./-]+\.(py|json|txt|js|css|html|svg|png|md)$")
+# HUD page files (from 4.0.0-beta.2): built into frontend/dist here, installed at resources/app/dist, so they go
+# into the patch as app/dist/<name>. The Electron main process files need an installer.
+HUD_ALLOWED = re.compile(r"^frontend/dist/(?!(main|preload|runtime|setup-page)\.js$)[\w./-]+\.(js|css|html|svg|png|woff2)$")
+HUD_FROM = "4.0.0-beta.2"  # the first installer whose hot patch step accepts HUD files
+
+
+def patch_path(f: str) -> str:
+    """Where a file sits in an installed copy, relative to resources/ (what the patch records)."""
+    return "app/dist/" + f[len("frontend/dist/"):] if f.startswith("frontend/dist/") else f
+
+
+def hud_dist_for(src: str) -> str | None:
+    """frontend/src/x.ts -> frontend/dist/x.js; index.html and style.css are copied as they are."""
+    if not src.startswith("frontend/src/"):
+        return None
+    name = src[len("frontend/src/"):]
+    if name.endswith(".ts"):
+        name = name[:-3] + ".js"
+    return "frontend/dist/" + name
+
+
+def _semver_key(v: str) -> tuple:
+    main, _, pre = v.partition("-")
+    nums = tuple(int(x) for x in re.findall(r"\d+", main)[:3])
+    pre_key = (1,) if not pre else (0, *[int(x) if x.isdigit() else x for x in re.split(r"[.]", pre)])
+    return nums + pre_key
 
 
 def load_or_make_key():
@@ -70,6 +96,14 @@ def changed_since_tag() -> list[str]:
                          capture_output=True, text=True).stdout.split()
     out += subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "backend/app", "backend/evals"],
                           cwd=ROOT, capture_output=True, text=True).stdout.split()
+    hud = subprocess.run(["git", "diff", "--name-only", tag, "--", "frontend/src"], cwd=ROOT,
+                         capture_output=True, text=True).stdout.split()
+    hud += subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "frontend/src"],
+                          cwd=ROOT, capture_output=True, text=True).stdout.split()
+    for src in hud:
+        dist = hud_dist_for(src)
+        if dist:
+            out.append(dist)
     print(f"Files changed since {tag}: {len(out)}")
     return out
 
@@ -95,7 +129,15 @@ def main() -> None:
     files = [Path(f).as_posix() for f in (a.files or changed_since_tag())]
     files = sorted({str(Path(f).resolve().relative_to(ROOT).as_posix()) if Path(f).is_absolute() else f for f in files})
     files = [f for f in files if (ROOT / f).is_file() and not f.endswith(".pyc") and "__pycache__" not in f]
-    bad = [f for f in files if not ALLOWED.match(f) or "requirements" in f]
+    hud_files = [f for f in files if HUD_ALLOWED.match(f)]
+    if hud_files and _semver_key(version) < _semver_key(HUD_FROM):
+        sys.exit(f"Zuvo {version} can't take HUD changes in a hot patch (that arrives with {HUD_FROM}). "
+                 "Leave these out, or ship them in an installer: " + ", ".join(hud_files))
+    stale = [f for f in hud_files if (ROOT / f.replace("frontend/dist/", "frontend/src/").replace(".js", ".ts")).exists()
+             and (ROOT / f).stat().st_mtime < (ROOT / f.replace("frontend/dist/", "frontend/src/").replace(".js", ".ts")).stat().st_mtime]
+    if stale:
+        sys.exit("Build the HUD first (cd frontend && npm run build); these are older than their source: " + ", ".join(stale))
+    bad = [f for f in files if not (ALLOWED.match(f) or HUD_ALLOWED.match(f)) or "requirements" in f]
     if bad:
         sys.exit("These can't go in a hot patch (they need a full installer): " + ", ".join(bad))
     if not files:
@@ -111,12 +153,20 @@ def main() -> None:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
-            z.writestr(f, (ROOT / f).read_bytes())
+            z.writestr(patch_path(f), (ROOT / f).read_bytes())
     zip_bytes = buf.getvalue()
+    # Privacy gate (release requirement): nothing personal may be inside a patch.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "patch.zip"
+        probe.write_bytes(zip_bytes)
+        scan = [sys.executable, str(Path(__file__).with_name("privacy_scan.py")), "--identity", "--release", str(probe)]
+        if subprocess.run(scan).returncode != 0:
+            sys.exit("Privacy gate: personal information in the patch (listed above). Nothing was written.")
     manifest = {
         "app_version": version, "patch": number, "notes": a.notes[:300], "created": int(time.time()),
         "zip_sha256": hashlib.sha256(zip_bytes).hexdigest(),
-        "files": [{"path": f, "sha256": hashlib.sha256((ROOT / f).read_bytes()).hexdigest()} for f in files],
+        "files": [{"path": patch_path(f), "sha256": hashlib.sha256((ROOT / f).read_bytes()).hexdigest()} for f in files],
     }
     raw = json.dumps(manifest, indent=1).encode()
     OUT.mkdir(exist_ok=True)

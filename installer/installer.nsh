@@ -73,3 +73,12 @@
   !define MUI_FINISHPAGE_TITLE_3LINES
   !define MUI_FINISHPAGE_TEXT "Thanks for the help. Zuvo has been removed from this PC."
 !endif
+
+; Up to 4.0.0-beta.1 the program file was Jarvis.exe; from beta.2 it is Zuvo.exe. The installer only knows to
+; close Zuvo.exe, so close a running Jarvis.exe (and the backend it started) first, or its files stay locked.
+; Data folders (%APPDATA%\Jarvis, %LOCALAPPDATA%\Jarvis) and the install folder are unchanged.
+!macro customInit
+  nsExec::Exec 'taskkill /IM Jarvis.exe /T /F'
+  Pop $0
+  Sleep 800
+!macroend

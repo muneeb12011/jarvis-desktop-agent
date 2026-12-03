@@ -5,7 +5,7 @@ NOT VERIFIED ON REAL PC. Built from the LinkedIn session log of 2026-11-28 and t
 ## 1. "He stopped again and again even though I didn't stop"
 
 **Cause.** Every phone message sent while a task was running started a new request. That stopped the old one,
-and the old one replied "Stopped, Muneeb." "Hey Zuvo, stop the task." also didn't count as a stop word, so it went
+and the old one replied "Stopped, Sam." "Hey Zuvo, stop the task." also didn't count as a stop word, so it went
 the same way and the log showed "Stopped" twice.
 
 **Fix.** A message sent while a task runs now *steers* it (`Agent.steer`):

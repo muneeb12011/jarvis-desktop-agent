@@ -100,7 +100,7 @@ def test_mcp_http_and_plugin_load(setup_files, monkeypatch):
     assert received["auth"] == "Bearer s3cret"
     assert received["body"] == {"entity_id": "light.desk", "brightness": 80}
 
-    assert REGISTRY["say_hello"].run({"name": "Muneeb"}).text == "hi Muneeb"
+    assert REGISTRY["say_hello"].run({"name": "Sam"}).text == "hi Sam"
 
     # Reload with an empty config removes everything that isn't built in.
     (setup_files / "integrations.json").write_text("{}")

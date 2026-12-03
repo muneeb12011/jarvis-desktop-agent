@@ -152,7 +152,9 @@ def alerts(limit: int = 50) -> list[dict]:
 
 def _re_redact(obj: Any) -> Any:
     if isinstance(obj, str):
-        return tracing.redact_text(obj, 400)
+        from .privacy import scrub
+
+        return scrub(tracing.redact_text(obj, 400))  # a shared trace never names you, your PC or your home folder
     if isinstance(obj, dict):
         return {k: _re_redact(v) for k, v in obj.items()}
     if isinstance(obj, list):

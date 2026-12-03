@@ -10,13 +10,13 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import config
+from . import config, dbheal
 
 DB_PATH: Path = config.LOG_DB_PATH
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = dbheal.connect(DB_PATH, timeout=10)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

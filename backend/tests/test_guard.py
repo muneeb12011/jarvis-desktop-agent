@@ -119,7 +119,7 @@ def test_suspicious_content_makes_any_change_ask():
 def test_secret_stores_always_ask():
     t = guard.Taint()
     reader = _tool("read_file")
-    assert isinstance(guard.gate(t, reader, {"path": r"D:\transfer\screen-agent\backend\.env"}, None), HardConfirm)
+    assert isinstance(guard.gate(t, reader, {"path": r"<Zuvo folder>\backend\.env"}, None), HardConfirm)
     assert isinstance(guard.gate(t, reader, {"path": r"C:\Users\me\.ssh\id_rsa"}, None), HardConfirm)
     assert guard.gate(t, reader, {"path": r"C:\Users\me\notes.txt"}, None) is None
     shell = _tool("run_powershell")

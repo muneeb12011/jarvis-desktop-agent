@@ -46,7 +46,7 @@ def _get_int(name: str, default: int) -> int:
 
 
 # ---------- Identity ----------
-USER_NAME = _get("JARVIS_USER_NAME", "")  # e.g. "Muneeb"
+USER_NAME = _get("JARVIS_USER_NAME", "")  # e.g. "Sam"
 # What the assistant is called: in the HUD, in what it says, and as the wake word. Folders, environment
 # variables and the installer keep their internal names, so changing this never moves or loses data.
 ASSISTANT_NAME = (_get("JARVIS_NAME", "Zuvo") or "Zuvo").strip()
@@ -64,7 +64,7 @@ USER_TITLE = _get(
     "JARVIS_USER_TITLE", ""
 )  # an optional way to address you ("sir"); empty = just your name now and then
 HOME_CITY = _get("JARVIS_CITY", "")  # default city for weather
-# Names, brands and words the speech recogniser should expect (comma separated), e.g. "Muneeb, Shopify, Lahore".
+# Names, brands and words the speech recogniser should expect (comma separated), e.g. "Sam, Shopify, Lahore".
 STT_WORDS = _get("JARVIS_STT_WORDS", "")
 
 # ---------- Brain ----------
@@ -72,6 +72,8 @@ STT_WORDS = _get("JARVIS_STT_WORDS", "")
 # one takes over mid-conversation.
 # Options: gemini, anthropic, openai, deepseek, groq, openrouter, mistral, cerebras, xai, together, ollama
 LLM_PROVIDERS = [p.strip() for p in _get("LLM_PROVIDERS", "gemini,ollama").split(",") if p.strip()]
+# Brains you switched off in Settings while keeping their key: never used as automatic backups.
+LLM_OFF = [p.strip() for p in _get("LLM_OFF", "").split(",") if p.strip()]
 
 GEMINI_API_KEY = _get("GEMINI_API_KEY")
 GEMINI_MODEL = _get("GEMINI_MODEL", "gemini-2.5-flash")
@@ -156,6 +158,13 @@ TRACE_MODE = _get("JARVIS_TRACE", "on").lower()
 # Work in the background (BACKGROUND.md): UI Automation instead of the mouse, Zuvo's own Chrome window for web work,
 # real input only after you pause. Settings > "Work in the background".
 BACKGROUND_MODE = _get("JARVIS_BACKGROUND", "off").lower()
+# Speed and token engine (SPEED-ENGINE.md): a cheaper model for routine steps, the strong one for hard steps.
+# on | off. FAST_MODEL / STRONG_MODEL: "" = automatic, or "model" / "provider:model" (Settings > Speed).
+SPEED_ROUTER = _get("JARVIS_ROUTER", "on").lower()
+FAST_MODEL = _get("JARVIS_FAST_MODEL", "")
+STRONG_MODEL = _get("JARVIS_STRONG_MODEL", "")
+# Read apps as text (UI Automation) instead of sending a screenshot when the text is enough: on | off.
+TEXT_FIRST = _get("JARVIS_TEXT_FIRST", "on").lower()
 # Phase 2 (INJECTION-DEFENSE.md): provenance + capabilities + the deterministic policy engine. "off" falls back to
 # the previous guard.gate + policy.decide path exactly. Only settable in .env, never from a request.
 POLICY_ENGINE = _get("JARVIS_POLICY_ENGINE", "on").lower() not in ("off", "0", "false", "no")

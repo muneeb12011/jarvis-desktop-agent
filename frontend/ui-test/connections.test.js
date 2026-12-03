@@ -26,7 +26,7 @@ const conn = (id, name, category, fields, extra = {}) => ({
 const items = () => [
   conn("google", "Google", "Email & calendar", [field("client_id", "OAuth client ID", false), field("client_secret", "OAuth client secret", true)], { oauth: true }),
   conn("slack", "Slack", "Chat", [field("token", "Bot token", true)]),
-  conn("github", "GitHub", "Code", [field("token", "Personal access token", true, { set: true, hint: "••••9f2a" })], { connected: true, account: "@muneeb" }),
+  conn("github", "GitHub", "Code", [field("token", "Personal access token", true, { set: true, hint: "••••9f2a" })], { connected: true, account: "@sam" }),
 ];
 
 const dom = new JSDOM(fs.readFileSync(path.join(DIST, "index.html"), "utf8"), {
@@ -63,7 +63,7 @@ const lastSent = () => sockets[0].sent[sockets[0].sent.length - 1];
 
   check("one card per service", d.querySelectorAll("#connList li.conn").length === 3);
   check("grouped by category", [...d.querySelectorAll("#connList .connCat")].map((c) => c.textContent).join("|") === "Email & calendar|Chat|Code");
-  check("connected card says who as", card("github").querySelector(".connStatus").textContent === "Connected as @muneeb");
+  check("connected card says who as", card("github").querySelector(".connStatus").textContent === "Connected as @sam");
   check("summary counts connections", d.getElementById("connSummary").textContent === "1 of 3 connected");
   check("safety line mentions encryption", /encrypted/.test(d.getElementById("connSafety").textContent));
   check("cards start collapsed", !card("slack").querySelector(".connBody"));

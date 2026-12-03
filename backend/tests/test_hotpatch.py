@@ -152,3 +152,65 @@ def test_settings_switch_turns_patches_off_but_check_now_still_works(env, monkey
     assert hotpatch.enabled()
     monkeypatch.delenv("ZUVO_PACKAGED")
     assert "Not available" in hotpatch.summary()
+
+
+# ------------------------------------------------------------------ HUD files (from 4.0.0-beta.2)
+
+
+def test_hud_page_files_can_be_patched_but_not_the_main_process(env):
+    key, root = env
+    (root / "app" / "dist").mkdir(parents=True)
+    (root / "app" / "dist" / "renderer.js").write_text("old")
+    hotpatch.stage(*make(key, {"app/dist/renderer.js": "new", "app/dist/style.css": "b{}", "backend/app/x.py": "VALUE = 3\n"}))
+    assert hotpatch.boot(root) == "applied patch 1"
+    assert (root / "app/dist/renderer.js").read_text() == "new" and (root / "app/dist/style.css").exists()
+    for bad in ("app/dist/main.js", "app/dist/preload.js", "app/dist/runtime.js", "app/dist/setup-page.js", "app/main.js",
+                "app/dist/../x.js", "app/package.json"):
+        man = json.loads(make(key, {bad: "x"}, n=2)[0])
+        assert any("not allowed" in p for p in hotpatch.problems(man)), bad
+
+
+def test_patched_hud_that_never_connects_is_rolled_back(env, monkeypatch):
+    import asyncio
+
+    key, root = env
+    (root / "app" / "dist").mkdir(parents=True)
+    (root / "app" / "dist" / "renderer.js").write_text("old")
+    monkeypatch.setattr(hotpatch, "ROOT", root)
+    monkeypatch.setattr(hotpatch, "HEALTHY_AFTER", 0)
+    monkeypatch.setattr(hotpatch, "HUD_WAIT", 0)
+    monkeypatch.setattr(hotpatch, "check_now", lambda: "")
+    hotpatch.stage(*make(key, {"app/dist/renderer.js": "broken"}))
+    hotpatch.boot(root)
+    assert hotpatch.trial_touches_hud()
+    notes = []
+
+    async def notify(m):
+        notes.append(m)
+        raise asyncio.CancelledError  # stop the loop after the first notice
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hotpatch.loop(notify, lambda: False))
+    assert (root / "app/dist/renderer.js").read_text() == "old"
+    assert "didn't work" in notes[0]["text"] and 1 in hotpatch.status()["bad"]
+
+
+def test_patched_hud_that_connects_is_kept(env, monkeypatch):
+    import asyncio
+
+    key, root = env
+    (root / "app" / "dist").mkdir(parents=True)
+    (root / "app" / "dist" / "renderer.js").write_text("old")
+    monkeypatch.setattr(hotpatch, "ROOT", root)
+    monkeypatch.setattr(hotpatch, "HEALTHY_AFTER", 0)
+    hotpatch.stage(*make(key, {"app/dist/renderer.js": "new"}))
+    hotpatch.boot(root)
+    notes = []
+
+    async def notify(m):
+        notes.append(m)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hotpatch.loop(notify, lambda: True))
+    assert (root / "app/dist/renderer.js").read_text() == "new" and "patch 1" in notes[0]["text"]

@@ -8,7 +8,7 @@ How a patch travels
   2. You upload patch.json, patch.json.sig and patch.zip to the GitHub release tagged "hotpatches".
   3. Installed copies check every 6 hours. A patch is downloaded only when its signature verifies against the
      built-in public key, it is for exactly this app version, its number is newer than the last one applied,
-     and every file is inside backend/app or backend/evals. Then the zip's hash is checked, and every file's
+     and every file is inside backend/app, backend/evals or (from 4.0.0-beta.2) the HUD's app/dist. Then the zip's hash is checked, and every file's
      hash is checked too. The patch is then staged, nothing is changed yet, and the user sees "Update ready,
      applies on the next restart".
   4. At the next backend start (runtime.ts runs `python -m app.hotpatch boot` first), the staged files are
@@ -49,7 +49,16 @@ BACKEND = Path(__file__).resolve().parents[1]  # .../backend
 ROOT = BACKEND.parent  # paths in a patch are relative to this (backend/app/x.py)
 PUBKEY_FILE = Path(__file__).with_name("patch_pubkey.txt")
 DEFAULT_URL = "https://github.com/muneeb12011/zuvo/releases/download/hotpatches"
-ALLOWED = re.compile(r"^backend/(app|evals)/[\w./-]+\.(py|json|txt|js|css|html|svg|png|md)$")
+# Backend files, and (since 4.0.0-beta.2) the HUD's page files. In an installed copy the HUD lives in
+# resources/app/dist, next to resources/backend, so its paths in a patch start with app/dist/. Files the Electron
+# main process loads (main.js, preload.js, runtime.js, setup-page.js) still need an installer: they run before the
+# patch step and a broken one could stop Zuvo from opening at all.
+ALLOWED = re.compile(
+    r"^(backend/(app|evals)/[\w./-]+\.(py|json|txt|js|css|html|svg|png|md)"
+    r"|app/dist/(?!(main|preload|runtime|setup-page)\.js$)[\w./-]+\.(js|css|html|svg|png|woff2))$"
+)
+HUD_PREFIX = "app/dist/"
+HUD_WAIT = 120.0  # seconds a patched HUD gets to connect before the patch counts as broken
 MAX_ZIP = 20 * 1024 * 1024
 HEALTHY_AFTER = 20.0  # seconds up before a patch on trial counts as good
 CHECK_EVERY = 6 * 3600
@@ -233,13 +242,35 @@ def check_now() -> str:
     return f"Update {man['patch']} is ready and applies on the next restart. {man.get('notes', '')}".strip()
 
 
-async def loop(notify) -> None:
-    """Started by main.py: mark a patch on trial good, say what changed, then check every 6 hours."""
+def trial_touches_hud() -> bool:
+    """The patch on trial changes HUD files, so the HUD has to connect before the patch counts as good."""
+    tr = state().get("trial") or {}
+    try:
+        record = json.loads((Path(tr["backup"]) / "record.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return any(str(r.get("path", "")).startswith(HUD_PREFIX) for r in record)
+
+
+async def loop(notify, hud_connected=None) -> None:
+    """Started by main.py: mark a patch on trial good, say what changed, then check every 6 hours.
+
+    hud_connected() says whether the HUD page is connected. A patch that changed HUD files is only marked good once
+    it is; if the patched HUD never connects, the old files go back (the HUD picks them up when it reloads or on the
+    next start)."""
     import asyncio
 
     if not enabled():
         return
     await asyncio.sleep(HEALTHY_AFTER)
+    if hud_connected is not None and trial_touches_hud():
+        waited = 0.0
+        while not hud_connected() and waited < HUD_WAIT:
+            await asyncio.sleep(2)
+            waited += 2
+        if not hud_connected():
+            logger.warning("The patched HUD didn't connect in %.0fs; putting the old files back", HUD_WAIT)
+            await asyncio.to_thread(rollback, ROOT, "the HUD didn't start")
     note = mark_healthy()
     if note:
         await notify({"type": "notice", "level": "info", "text": note})

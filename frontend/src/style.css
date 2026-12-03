@@ -1631,3 +1631,160 @@ body { --state: var(--accent); --state-soft: var(--accent-soft); }
 #barButtons { flex: 0 1 auto; min-width: 0; gap: 0; }
 #barButtons > .icon { width: 28px; flex: none; }
 @media (max-width: 460px) { #brainName { display: none; } #barButtons > .icon { width: 27px; } }
+
+/* First-run wizard: the brain picker wraps onto two rows instead of squeezing eight names into one strip. */
+.segmented.obBrainPick { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 3px; margin-bottom: var(--s-3); }
+.segmented.obBrainPick button + button { border-left: 0; }
+
+/* Settings: every text box looks like the others. Some cards build their own inputs (search boxes, number and
+   address fields, text areas) and only the text and password types were styled, so those showed up as bare
+   grey browser boxes. :where keeps these at low strength so a card's own rules still win. */
+:where(#settings, #onboard, #textSheet) :where(input:not([type]), input[type="text"], input[type="search"], input[type="email"],
+  input[type="url"], input[type="number"], input[type="tel"], input[type="date"], input[type="time"], input[type="datetime-local"],
+  input[type="password"], textarea),
+input.input {
+  min-width: 0;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-sm);
+  background: rgba(0, 0, 0, 0.22);
+  color: var(--text);
+  font: 13px/1.3 var(--read);
+  box-sizing: border-box;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+:where(#settings, #onboard, #textSheet) :where(textarea) { min-height: 64px; resize: vertical; width: 100%; }
+#recallSearch { width: 100%; margin: var(--s-2) 0; }
+:where(#settings, #onboard, #textSheet) :where(input, textarea)::placeholder { color: var(--text-3); }
+:where(#settings, #onboard, #textSheet) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):hover {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+:where(#settings, #onboard, #textSheet) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):focus {
+  outline: none;
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(212, 255, 63, 0.12));
+}
+input[type="search"]::-webkit-search-cancel-button { filter: invert(1) opacity(0.6); }
+/* Plain check boxes (not the round switches) take the accent colour instead of the browser's blue. */
+:where(#settings, #onboard, #textSheet) input[type="checkbox"]:not(.switch input) { accent-color: var(--accent-strong); width: 15px; height: 15px; }
+#settings label.row:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 8px; color: var(--text); font: 500 13px var(--ui); }
+
+/* Intelligence card: the box rules above also caught the on/off switches, stretching them into long bars, and
+   squeezed the feed type picker to "RSS / A". Switches keep their own size; the picker gets room for its words. */
+.intelAdd input[type="checkbox"], .intelQuiet input[type="checkbox"] { flex: none; width: 32px; height: 18px; padding: 0; min-height: 0; border: 0; border-radius: var(--r-pill); background: rgba(255, 255, 255, 0.14); }
+.intelAdd input[type="checkbox"]:checked, .intelQuiet input[type="checkbox"]:checked { background: var(--accent-strong); }
+.intelAdd select.intelKind { flex: 0 0 auto; min-width: 150px; }
+.intelAdd label.switch { flex: 0 0 auto; white-space: nowrap; }
+.intelQuiet input:not([type="checkbox"]) { width: 72px; flex: none; }
+
+/* Low-end PCs (see frameGap in renderer.ts): no glows or shimmering loops that keep the GPU busy all the time. */
+.low-end .state-thinking #stateWord::before, .low-end .state-executing #stateWord::before, .low-end .state-speaking #stateWord::before { animation: none !important; }
+/* ================================================================ Speed meter pill + Settings > Office & sales (office-ui.ts) */
+.meterPill {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-pill);
+  color: var(--text-3);
+  font: 500 10.5px/1.5 var(--mono, var(--ui));
+  white-space: nowrap;
+  cursor: default;
+}
+.meterPill[hidden] { display: none; }
+.meterPill.running { color: var(--warm); border-color: rgba(255, 154, 60, 0.4); }
+.officeSection { padding: 10px 0 6px; border-top: 1px solid var(--border-2); }
+.officeSection:first-child { border-top: 0; }
+.officeSection h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.officeSwitch { display: flex; gap: 10px; align-items: flex-start; padding: 4px 0; cursor: pointer; }
+.officeSwitch input { margin-top: 3px; flex: none; }
+.officeSwitch .hint { display: block; margin: 1px 0 0; }
+.officeField { padding: 4px 0; }
+.officeField label { display: block; font-size: 12px; margin-bottom: 3px; }
+.officeInline { display: flex; gap: 6px; align-items: center; }
+.officeInline .field { flex: 1; min-width: 0; }
+.officeGrid { display: grid; grid-template-columns: minmax(110px, 38%) 1fr; gap: 6px 10px; align-items: center; margin-bottom: 8px; }
+.officeGrid label { font-size: 12px; color: var(--text-2); }
+.officeGrid textarea { resize: vertical; }
+.officeNote { color: var(--good); }
+
+/* Settings > Phone: from anywhere guide (PHONE-AWAY.md) */
+.phoneGuide { margin: 12px 0; padding: 10px 12px; border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 12px; background: rgba(255, 255, 255, 0.03); }
+.phoneGuide > summary, .phoneSecurity > summary { cursor: pointer; font-weight: 600; }
+.phoneSteps { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 10px; }
+.phoneSteps li > span { display: block; }
+.phoneLinks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.phoneAwayCheck { margin-top: 12px; }
+.phoneChecks { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.phoneChecks li.ok b { color: #3ee0c0; }
+.phoneChecks li.bad b { color: #ff9a3c; }
+.phoneSecurity { margin-top: 12px; }
+.phoneSecList { margin: 6px 0; padding-left: 18px; display: grid; gap: 4px; font-size: 12.5px; opacity: 0.9; }
+
+/* ---- header fits: no counter, long words shorten instead of pushing buttons out ---- */
+#stateWord, #brainName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#barButtons { flex: none; }
+#meterPill, .meterPill { display: none !important; }
+
+/* ---- Settings search ---- */
+#settings > .sheetHead.ssHead { flex-wrap: wrap; row-gap: 8px; column-gap: 10px; }
+.ssWrap { position: relative; flex: 1 1 220px; min-width: 0; max-width: 520px; display: flex; align-items: center; }
+#ssBox {
+  width: 100%; min-width: 0; height: 32px; padding: 0 64px 0 32px;
+  border: 1px solid var(--border-2); border-radius: var(--r-pill);
+  background: rgba(0, 0, 0, 0.22) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='6'/%3E%3Cpath d='M20 20l-4.2-4.2'/%3E%3C/svg%3E") no-repeat 11px center / 15px;
+  color: var(--text); font: 500 13px var(--ui); outline: none;
+}
+#ssBox:focus { border-color: var(--accent, #c6f432); box-shadow: 0 0 0 3px rgba(198, 244, 50, 0.15); }
+#ssBox::placeholder { color: var(--text-3); }
+.ssCount { position: absolute; right: 12px; font: 500 11px var(--ui); color: var(--text-3); pointer-events: none; }
+.ssChips { order: 9; flex: 1 0 100%; display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 4px; scrollbar-width: thin; }
+.ssChip {
+  flex: none; padding: 4px 10px; border: 1px solid var(--border-2); border-radius: var(--r-pill);
+  background: var(--surface); color: var(--text-2, var(--text)); font: 500 11.5px var(--ui); white-space: nowrap; cursor: pointer;
+}
+.ssChip:hover { border-color: var(--accent, #c6f432); color: var(--text); }
+#settings .group { scroll-margin-top: 130px; }
+#settings .group.ssHidden { display: none !important; }
+#settings .group.ssHit { border-color: rgba(198, 244, 50, 0.35); }
+#settings .group.ssFlash { animation: ssFlash 1.2s ease-out; }
+@keyframes ssFlash { 0% { box-shadow: 0 0 0 2px rgba(198, 244, 50, 0.6); } 100% { box-shadow: 0 0 0 0 rgba(198, 244, 50, 0); } }
+.ssNone { margin: 8px 4px 12px; }
+
+/* ---- Rules and learning rows: real buttons that stay inside the card ---- */
+.lesson.learnRow { align-items: center; gap: 10px; padding: 10px 10px 10px 12px; }
+.learnActs { flex: none; display: flex; gap: 6px; align-items: center; }
+.learnBtn {
+  flex: none; min-width: 54px; height: 26px; padding: 0 10px;
+  border: 1px solid var(--border-2); border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.04); color: var(--text); font: 600 11.5px var(--ui); cursor: pointer;
+}
+.learnBtn:hover { background: rgba(255, 255, 255, 0.09); }
+.learnBtn.danger { color: var(--danger); border-color: rgba(255, 90, 90, 0.35); }
+.learnBtn.danger:hover { background: var(--danger-soft); }
+@media (max-width: 520px) {
+  .lesson.learnRow { flex-wrap: wrap; }
+  .learnActs { width: 100%; justify-content: flex-end; }
+}
+#ssBox::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+
+/* Settings > Check everything (checkup-ui.ts) */
+.ckGroup .ckSummary { font-size: 11.5px; color: var(--good); }
+.ckGroup .ckSummary.bad { color: var(--danger); }
+.ckRun { margin: 4px 0 10px; padding: 8px 16px; border-radius: 999px; border: 1px solid var(--accent-ring);
+  background: var(--accent-soft); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.ckRun:hover:not(:disabled) { background: var(--accent); color: #111; }
+.ckRun:disabled { opacity: .7; cursor: progress; }
+.ckList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ckItem { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, 0.025); }
+.ckDot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; margin-top: 5px; background: var(--text-3); }
+.ckItem.ok .ckDot { background: var(--good); box-shadow: 0 0 8px var(--good-soft); }
+.ckItem.bad { border-color: rgba(255, 92, 122, 0.35); }
+.ckItem.bad .ckDot { background: var(--danger); box-shadow: 0 0 8px var(--danger-soft); }
+.ckMain { min-width: 0; flex: 1; }
+.ckTitle { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.ckArea { font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
+.ckName { font-weight: 600; color: var(--text); }
+.ckDetail { font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.ckFix { font-size: 12px; color: var(--accent); margin-top: 2px; }

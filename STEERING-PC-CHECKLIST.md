@@ -4,7 +4,7 @@ Restart Zuvo first (close it and run start-jarvis.bat), so the backend, HUD and 
 
 1. **Steering.** Start a long task from the phone, for example "go to my LinkedIn connections and find recruiters".
    While it works, send "don't message anyone, just list them".
-   - Expected: "Got your message. Adjusting what I'm doing." and the task carries on that way. No "Stopped, Muneeb."
+   - Expected: "Got your message. Adjusting what I'm doing." and the task carries on that way. No "Stopped, Sam."
 2. **Stop.** Send "Hey Zuvo, stop the task."
    - Expected: one "Stopped" reply, not "Stopping." plus "Stopped".
 3. **Not a stop.** During a task, say or send "No, don't stop."

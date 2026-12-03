@@ -44,8 +44,22 @@ def test_has_urdu():
 def test_the_prompt_asks_for_urdu_script_when_the_reply_is_spoken(monkeypatch):
     monkeypatch.setattr(config, "LANGUAGE", "ur")
     spoken = languages.rules(spoken=True)
-    assert "Urdu script" in spoken and "never in Roman letters" in spoken and "never translated" in spoken
-    assert "Roman Urdu" in languages.rules(spoken=False)
+    assert "Urdu script" in spoken and "Never write Urdu in Roman letters" in spoken and "never translated" in spoken
+    typed = languages.rules(spoken=False)
+    assert "Urdu script" in typed and "Never write Urdu in Roman letters" in typed
+
+
+def test_urdu_mode_asks_for_real_urdu_not_a_mix(monkeypatch):
+    monkeypatch.setattr(config, "LANGUAGE", "ur")
+    rule = languages.rules(spoken=True)
+    assert "proper, natural Urdu" in rule and "not Hindi" in rule and "natural mix" not in rule
+
+
+def test_short_english_inside_urdu_is_read_by_the_urdu_voice():
+    assert languages.speech_runs("جی، ہو گیا۔ Chrome کھل گیا ہے۔") == [("ur", "جی، ہو گیا۔ Chrome کھل گیا ہے۔")]
+    runs = languages.speech_runs("ٹھیک ہے، I will open the quarterly sales report now for you.")
+    assert [s for s, _ in runs] == ["ur", "en"]
+    assert languages.speech_runs("Opened Chrome.") == [("en", "Opened Chrome.")]
 
 
 def test_english_only_mode_still_answers_urdu_in_kind(monkeypatch):
@@ -88,7 +102,11 @@ def edge(monkeypatch):
 
 
 def test_each_language_run_is_spoken_by_its_own_voice_in_order(edge):
+    # A one-word app name stays with the Urdu voice; a whole English sentence gets the English voice.
     audio = asyncio.run(voice.synthesize("ہاں جی، Chrome کھل گیا ہے۔"))
+    assert audio == b"<ur-PK-AsadNeural>"
+    edge.calls.clear()
+    audio = asyncio.run(voice.synthesize("ہاں جی، I opened the quarterly sales report for you. ٹھیک ہے؟"))
     assert audio == b"<ur-PK-AsadNeural><en-IN-PrabhatNeural><ur-PK-AsadNeural>"
     assert [v for v, _ in edge.calls] == ["ur-PK-AsadNeural", "en-IN-PrabhatNeural", "ur-PK-AsadNeural"]
 
@@ -178,8 +196,8 @@ def test_the_address_is_never_empty_because_other_code_builds_sentences_with_it(
     assert (
         env_result(JARVIS_USER_NAME="", JARVIS_USER_TITLE="")[3] == "'sir'"
     )  # the old fallback, only when no name is set
-    assert env_result(JARVIS_USER_NAME="Muneeb", JARVIS_USER_TITLE="")[3] == "'Muneeb'"
-    assert env_result(JARVIS_USER_NAME="Muneeb", JARVIS_USER_TITLE="boss")[3] == "'boss'"
+    assert env_result(JARVIS_USER_NAME="Sam", JARVIS_USER_TITLE="")[3] == "'Sam'"
+    assert env_result(JARVIS_USER_NAME="Sam", JARVIS_USER_TITLE="boss")[3] == "'boss'"
 
 
 def test_urdu_switches_to_a_multilingual_model_and_an_indian_english_voice():

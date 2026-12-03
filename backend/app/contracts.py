@@ -204,6 +204,9 @@ def _snap_screen(ctx: Context) -> dict:
     return {"window": WINDOW(), "value": FOCUSED_VALUE()}
 
 
+_ADDRESS_ONLY = re.compile(r"^\s*([\w.+'-]+@[\w-]+(\.[\w-]+)+\s*[,;]?\s*)+$")
+
+
 def _is_send(ctx: Context) -> str | None:
     """The text this action would send to a person, or None (outbox decides what a send is)."""
     from . import outbox
@@ -211,7 +214,10 @@ def _is_send(ctx: Context) -> str | None:
     if not outbox.is_messaging(ctx.window):
         return None
     if ctx.tool == "type_text" and ctx.args.get("press_enter"):
-        return str(ctx.args.get("text", ""))
+        text = str(ctx.args.get("text", ""))
+        if _ADDRESS_ONLY.match(text):
+            return None  # an address typed into To/Cc (Enter picks the recipient): nothing is sent yet
+        return text
     if ctx.tool == "press_keys":
         from .actuator import normalize_keys
 
@@ -227,7 +233,7 @@ def _is_send(ctx: Context) -> str | None:
 
 def _send_pre(ctx: Context) -> str | None:
     text = _is_send(ctx) if ctx.tool != "type_text" or ctx.args.get("press_enter") else str(ctx.args.get("text", ""))
-    if not text:
+    if not text or _ADDRESS_ONLY.match(text):
         return None
     prev = sent_before(ctx.window, text)
     if prev and not _AGAIN.search(ctx.goal or ""):
@@ -545,7 +551,7 @@ _CLAIMS = re.compile(r"^\W*(done|all set|opened)\b|\b(ho gaya|ho gayi|kar diya|k
 
 
 def claims_done(text: str) -> bool:
-    """The draft's first sentence says it worked ("Done, Muneeb. I've opened...", "Chrome mein khol di hai")."""
+    """The draft's first sentence says it worked ("Done, Sam. I've opened...", "Chrome mein khol di hai")."""
     head = (text or "")[:120]
     if os.environ.get("JARVIS_INTEL", "on") == "off":
         return False

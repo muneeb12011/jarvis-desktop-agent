@@ -53,9 +53,9 @@ def test_talk_in_english_is_remembered():
 
 
 def test_profile_name_is_remembered():
-    standing_prefs.learn("Open the muneeb chrome")
-    assert standing_prefs.get("chrome_profile") == "muneeb"
-    assert not standing_prefs.learn("open the existing chrome") or standing_prefs.get("chrome_profile") == "muneeb"
+    standing_prefs.learn("Open the sam chrome")
+    assert standing_prefs.get("chrome_profile") == "sam"
+    assert not standing_prefs.learn("open the existing chrome") or standing_prefs.get("chrome_profile") == "sam"
 
 
 # --- blocking
@@ -161,8 +161,8 @@ def test_file_url_contract_reads_the_title_not_the_host(monkeypatch):
 
 
 def test_done_claims_are_replaced_not_contradicted():
-    assert contracts.claims_done("Done, Muneeb. I've opened the PDF in Chrome for you.")
-    assert contracts.claims_done("CSV file Chrome mein khol di hai, Muneeb.")
+    assert contracts.claims_done("Done, Sam. I've opened the PDF in Chrome for you.")
+    assert contracts.claims_done("CSV file Chrome mein khol di hai, Sam.")
     assert not contracts.claims_done("I couldn't open it, sorry.")
 
 
@@ -170,15 +170,15 @@ def test_done_claims_are_replaced_not_contradicted():
 
 def test_leaked_thinking_is_dropped():
     leaked = ("吉thought\nThe user has a Chrome window open with many tabs.\n\nPlan:\n1. Click the address bar [6].\n"
-              "2. Type docs.new and press Enter.I see the Chrome window now, Muneeb. I'll use this tab.")
-    assert reply_clean.clean(leaked) == "I see the Chrome window now, Muneeb. I'll use this tab."
+              "2. Type docs.new and press Enter.I see the Chrome window now, Sam. I'll use this tab.")
+    assert reply_clean.clean(leaked) == "I see the Chrome window now, Sam. I'll use this tab."
 
 
 def test_stray_tokens_and_foreign_replies():
     assert reply_clean.clean_narration("श्रेष्ठ") == ""
     assert reply_clean.wrong_language("下一步，我会直接在你的这个 Chrome 窗口里操作。你想要我帮你搜索什么？")
     assert not reply_clean.wrong_language("ہاں جی، ہو گیا۔ Chrome کھل گیا ہے۔")
-    assert not reply_clean.wrong_language("Naya tab khol diya hai, Muneeb.")
+    assert not reply_clean.wrong_language("Naya tab khol diya hai, Sam.")
     assert reply_clean.clean("Done. Opened it.") == "Done. Opened it."
 
 

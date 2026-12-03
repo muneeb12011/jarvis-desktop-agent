@@ -39,12 +39,28 @@ def test_single_provider_errors_without_prefix():
     assert "no credit" in out and "Claude" in out
 
 
-def test_only_local_ollama_down():
+def test_only_local_ollama_down(monkeypatch):
+    monkeypatch.setattr(fe, "_any_online_key", lambda: True)
     out = fe.explain("No AI provider is available right now. ollama: localhost:11434 timed out", online=ONLINE)
     assert "Ollama" in out and "isn't running" in out
+
+
+def test_fresh_install_without_any_key_asks_for_one(monkeypatch):
+    monkeypatch.setattr(fe, "_any_online_key", lambda: False)
+    out = fe.explain("No AI provider is available right now. ollama: localhost:11434 timed out", online=ONLINE)
+    assert "AI key" in out and "Settings, Brain" in out and "Ollama" not in out
 
 
 def test_unknown_error_keeps_a_short_detail_without_json():
     out = fe.explain('Gemini returned nothing (SAFETY) {"huge": "json"}', online=ONLINE)
     assert out.startswith("I can't reach my language model right now.")
     assert "{" not in out and len(out) < 220
+
+
+def test_two_different_problems_are_both_named():
+    from app import friendly_errors as fe
+
+    msg = ("No AI provider is available right now. gemini: gemini-3.5-flash-lite busy (429, retry in 37s) | "
+           "groq: Groq error 401: Invalid API Key")
+    out = fe.explain(msg, online=lambda: True)
+    assert "Groq rejected my API key" in out and "Gemini has used up its free limit" in out

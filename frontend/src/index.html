@@ -76,7 +76,7 @@
     </section>
 
     <section id="talkPanel" hidden aria-label="Talk, one on one">
-      <div id="talkStage"><canvas id="talkFace" width="400" height="560" role="img" aria-label="Nova"></canvas></div>
+      <div id="talkStage"><canvas id="talkFace" width="400" height="560" role="img" aria-label="Zuvo"></canvas></div>
       <p id="talkCaption" dir="auto" aria-live="polite">Say something.</p>
       <div id="talkControls">
         <button id="talkStop" type="button">Cut in</button>
@@ -157,9 +157,10 @@
       <div class="obStep" data-step="3" hidden>
         <p class="obKicker">Setup · 3 of 5</p>
         <h2>Give me a brain</h2>
-        <p class="obText">I think with Google Gemini. A free key takes about a minute: sign in, press <b>Create API key</b>, copy it here.</p>
-        <p class="hint">Rather use Claude, GPT, DeepSeek, Groq or a model on this PC? Press <b>Skip</b> and choose it under Settings, then Brain.</p>
-        <button id="obGetKey" class="ghost wide">Open Google AI Studio</button>
+        <p class="obText">Pick the AI I think with, then paste its key. Groq and Gemini are free and take about a minute: sign in, create an API key, copy it here.</p>
+        <div class="segmented obBrainPick" id="obBrain" role="radiogroup" aria-label="Which AI Zuvo thinks with"></div>
+        <p class="hint">Have a model on this PC (Ollama)? Press <b>Skip</b> and turn it on under Settings, then Brain.</p>
+        <button id="obGetKey" class="ghost wide">Get a free Groq key</button>
         <label class="field obKey"><span>API key</span><input id="obKey" type="password" autocomplete="off" spellcheck="false" placeholder="paste it here" /></label>
         <p id="obKeyState" class="obState"></p>
       </div>
@@ -236,7 +237,7 @@
         <label class="switch"><input type="checkbox" id="optFollow" /><span>Keep listening after a spoken reply</span></label>
         <label class="switch"><input type="checkbox" id="optBarge" /><span>Let me interrupt while Zuvo talks</span></label>
         <div class="micCheck"><span>Mic</span><i><s id="micLevel"></s></i><em id="micState">off</em></div>
-        <label class="field"><span>Words I use</span><input id="optSttWords" type="text" maxlength="400" placeholder="Names and brands, e.g. Muneeb, Shopify, Lahore" /></label>
+        <label class="field"><span>Words I use</span><input id="optSttWords" type="text" maxlength="400" placeholder="Names and brands, e.g. Sam, Shopify, Lahore" /></label>
         <p class="hint">Helps Zuvo spell names right when you talk, dictate (Ctrl+Alt+D) or give commands. Separate with commas.</p>
       </div>
 
@@ -450,6 +451,7 @@
   <script src="connections-ui.js"></script>
   <script src="phone-ui.js"></script>
   <script src="places-ui.js"></script>
+  <script src="office-ui.js"></script>
   <script src="security-ui.js"></script>
   <script src="intel-ui.js"></script>
   <script src="clicks-ui.js"></script>
@@ -465,6 +467,8 @@
   <script src="feeds-ui.js"></script>
   <script src="direction-ui.js"></script>
   <script src="dictate-ui.js"></script>
+  <script src="settings-search.js"></script>
+  <script src="checkup-ui.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

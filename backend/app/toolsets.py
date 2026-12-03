@@ -53,6 +53,9 @@ CORE |= {"alert_phone"}  # Zuvo can always reach the user on their phone
 CORE |= {"powershell_help"}  # tiny schema; keeps shell commands right first time
 CORE |= {"knowledge_search", "my_direction", "direction_lessons", "open_lesson"}  # what the user's sources said, with source and date (knowstore.py)
 CORE |= {"run_skill"}  # skills replay in seconds; the model must always be able to reach them
+CORE |= {"unfinished_tasks", "task_note"}  # carry on after a shutdown (CONTINUITY.md)
+CORE |= {"diary"}  # what happened on any day, kept for good (DIARY.md)
+CORE |= {"phone_away"}  # the phone app from another city, PC on/off (PHONE-AWAY.md)
 CORE |= {"about_me", "undo_last", "undo_last_request", "remember_about", "recall_about", "add_commitment", "list_commitments"}
 
 BUILTIN_GROUPS = {
@@ -83,12 +86,14 @@ BUILTIN_GROUPS = {
         "cancel_job",
         "pause_job",
         "resume_job",
+        "stop_all_jobs",
         "team_status",
         "cancel_team",
         "undo_history",
     ],
     "agents": ["ai_agents_overview", "ai_agent_detail", "ai_agent_control"],
     "routines": ["create_routine", "list_routines", "delete_routine", "toggle_routine"],
+    "data": ["backup_now", "list_backups", "restore_backup", "export_my_data", "make_support_report"],
     "activity": ["activity_report", "activity_search", "what_was_i_doing"],
     "workspaces": ["save_workspace", "restore_workspace", "list_workspaces", "delete_workspace"],
     "people": ["complete_commitment", "list_people", "forget_about"],
@@ -126,6 +131,15 @@ BUILTIN_GROUPS = {
     "proof": ["rehearse_web_form", "list_proofs"],
     "intel": ["watch_feed", "watch_page", "list_watches", "unwatch", "recent_intel_events"],
     "knowledge": ["research_topic", "research_result", "save_fact", "direction_task"],
+    "office": ["excel_build", "word_build", "pdf_build", "word_fill_template", "mail_merge", "pdf_tools",
+               "make_sales_document", "business_profile", "outlook_email", "outlook_inbox"],
+    "sales": ["intake", "show_batch", "scan_app_form", "save_app_form", "teach_app", "enter_batch", "list_entry_apps",
+              "sales_report", "run_sales_job", "run_playbook", "find_business_contacts", "read_app", "crm_push",
+              "sales_book", "record_payment", "deal", "schedule_sales"],
+    "smallbiz": ["bank_reconcile", "bank_apply", "expense_rule", "staff", "payroll_rules", "run_payroll",
+                 "close_payroll", "whatsapp_inbox", "whatsapp_send", "whatsapp_drafts", "autopilot"],
+    "workpack": ["export_workpack", "import_workpack"],
+    "reverse": ["re_inspect", "re_strings", "re_data", "re_unpack", "re_api"],
     "meeting": [
         "start_meeting",
         "stop_meeting",
@@ -138,6 +152,11 @@ BUILTIN_GROUPS = {
 _NAME_TO_GROUP = {name: g for g, names in BUILTIN_GROUPS.items() for name in names}
 
 GROUP_HELP = {
+    "office": "make finished Excel workbooks (formats, totals, summaries, charts), Word documents and PDFs in one call, fill Word templates and mail merge, convert/merge/split/read PDFs and fill PDF forms, invoices and quotations with exact totals, the company's business profile",
+    "sales": "sales office work end to end: read orders/leads from email (Outlook, Gmail), PDFs, sheets and text into a batch, learn the company's own entry program once and type records into it with read-back, sales reports, whole jobs and saved playbooks, read an app window as text, find businesses' published emails and phones in the background",
+    "smallbiz": "small business office work: reconcile a bank statement against invoices and sort expenses, payroll from attendance (biometric/sheet) with salary sheet, payslips and bank transfer list, staff list, read unread WhatsApp Web customer chats, drafted replies and send the ones the user approved, the autopilot that does all this by itself",
+    "workpack": "save learned skills, entry programs and playbooks as one shareable .zuvopack file, or load one",
+    "reverse": "reverse engineering: what a program/.exe/.dll or app folder is built with and what it does, the hidden text, SQL and connection strings in it, where an app keeps its data and reading its databases (SQLite, FoxPro .dbf, Access) and settings read-only, taking apart Electron/PyInstaller/.NET/zip/installer files, and mapping a website's hidden API while the user uses it",
     "knowledge": "research a question in the background with cited sources, read research results, keep a fact from a page with its link",
     "intel": "watch RSS/Atom feeds and web pages (docs, changelogs, prices) in the background, list/stop watches, "
     "and read recent events from watched sources (GitHub, feeds, pages)",
@@ -152,6 +171,7 @@ GROUP_HELP = {
     "screen_extra": "scroll, drag, wait for UI, save a screenshot to disk",
     "clipboard": "read or set the clipboard, see what was copied earlier today and put an old clip back",
     "memory_extra": "forget facts, cancel reminders, list notes, see and delete what you've learned about how the user likes things",
+    "data": "backups of the user's Zuvo data, restore, download my data, a support report to share",
     "assistant": "Zuvo's own settings, integrations status/reload, background job list/detail/pause/resume/cancel",
     "agents": "see which other AI tools are running (Claude Code, Cursor, Codex...), what each is doing, which one needs the user, and nudge one",
     "routines": "create/list/delete automations that run on a schedule or when something happens",
@@ -167,6 +187,9 @@ GROUP_HELP = {
 
 # Cheap keyword routing so common requests don't need an extra round trip.
 _KEYWORDS: list[tuple[str, str]] = [
+    (r"\b(reverse[- ]?engineer\w*|decompil\w*|disassembl\w*|unpack|asar|pyinstaller|ilspy|\.exe|\.dll|exe file|dll|binary|binaries|file format|what('s| is) inside|how (does|is) (this|that|the) (app|program|software|site|website) (work|built|made)|where does .{0,30} (keep|store|save)|its (database|data file)|\.dbf|foxpro|\.mdb|\.accdb|sqlite|hidden api|api (calls|endpoints|map)|endpoints?|network (calls|requests|traffic))\b", "reverse"),
+    (r"\b(bank statement|statement|reconcil\w*|expenses?|spend(ing)?|spent|bank charges|payroll|salar(y|ies)|payslips?|pay ?slips?|attendance|biometric|punch(es)?|overtime|advances?|staff|employees?|wages|whats ?app|customers? (messages?|chats?)|reply to (customers|my customers|messages)|unread|drafts?|autopilot|by itself|automatic(ally)?)\b", "smallbiz"),
+    (r"\b(share|export|import|pack|zuvopack|another (pc|computer)|colleague|new pc|move (my|the) (skills|workflows?))\b", "workpack"),
     (r"\b(direction|my plan|what should i (do|learn|study)|career|stuck|research\w*|find out (about|what|whether|if|how)|look (in)?to|dig into|sources?|cite|citations?|keep (this|that) fact|save (this|that) fact)\b", "knowledge"),
     (r"\b(rss|atom|feeds?|watch (this|that|the)( \w+)? (page|site|feed|blog|docs?)|monitor (this|that|the|a)|"
      r"keep an eye on|tell me (when|if) .{0,40}(changes?|posts?|publish|in stock)|changelog|watch(es|ing)? list|"
@@ -178,6 +201,19 @@ _KEYWORDS: list[tuple[str, str]] = [
         r"form filling|add (these|them|the rows?|rows?) to|rows?|records?|spreadsheet|excel|xlsx|csv|"
         r"check (the|this|these|my) (data|sheet|list|records)|duplicates?|invoices?|typ(e|ing) (it|them|this) (in|into))\b",
         "data_entry",
+    ),
+    (
+        r"\b(excel|xlsx|spreadsheet|workbook|sheet|word (doc|file|document)|docx|pdf|invoices?|quotations?|quotes?|"
+        r"receipts?|delivery notes?|letterhead|template|mail ?merge|report|chart|pivot|summary sheet|my company|business profile|outlook)\b",
+        "office",
+    ),
+    (
+        r"\b(orders?|sales|leads?|customers?|clients?|entries|entry|data ?entry|enter (them|these|the|all|each|this)|"
+        r"erp|crm|hubspot|zoho|salesforce|pipedrive|odoo|software|our (system|program|app)|company (system|program|app|software)|batch|playbook|daily orders|"
+        r"outlook|inbox|emails? (from|of)|contacts? (of|for)|emails? of|phone numbers?|maps|google maps|businesses|shops|"
+        r"learn (this|the) form|watch me enter|owes?|owed|overdue|unpaid|paid|payments?|deals?|pipeline|follow ?ups?|"
+        r"quotes? (sent|status)|deal (won|lost)|prospects?|sold|sell|sales briefing)\b",
+        "sales",
     ),
     (
         r"\b(file|folder|pdf|docx?|xlsx?|pptx?|excel|spreadsheet|word doc|powerpoint|slides?|invoice|contract|resume|cv|download|desktop|documents?|mentions?|read the|save (it|this) (to|as)|csv|move|copy|rename|"
@@ -209,6 +245,8 @@ _KEYWORDS: list[tuple[str, str]] = [
     ),
     (r"\b(save (location|folder)s?|where (do|will|did) you save|save (my |the )?(files|downloads|screenshots|notes) (to|in))\b", "assistant"),
     (r"\b(setting|voice|speak (faster|slower)|integration|plugin|background|jobs?|teams?|parallel)\b", "assistant"),
+    (r"\b(back ?ups?|backed up|restore|my data|export (all|everything)|support report|erase (my|all)|"
+     r"lost my (memories|data))\b", "data"),
     (
         r"\b(routine|automat|every (day|morning|evening|week|hour|monday|weekday)|whenever|when i open|"
         r"each time|schedule)\b",

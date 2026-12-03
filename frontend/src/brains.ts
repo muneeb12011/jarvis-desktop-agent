@@ -419,6 +419,14 @@ function onProviderResult(m: {
       brainRender();
     }
     if (id) brainSetNote(id, m.ok ? "good" : "bad", m.message);
+    // A key that just passed its test is what the person wants to use: switch it on and save it now, instead of
+    // leaving it in the box until they find Apply (a working key that was never saved looked like a broken app).
+    if (id && m.ok && (brainUi.keys[id] ?? "").trim()) {
+      if (!brainUi.order.includes(id)) brainUi.order.unshift(id);
+      brainRender();
+      brainSetNote(id, "good", `${m.message} Saving it and switching it on...`);
+      brainApply();
+    }
     return;
   }
   brainUi.saving = false;

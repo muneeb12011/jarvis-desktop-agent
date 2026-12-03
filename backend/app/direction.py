@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import config
+from . import config, sense
 
 logger = logging.getLogger(__name__)
 
@@ -450,9 +450,12 @@ def find_lessons(force: bool = False) -> list[dict]:
             if not url.startswith("https://") or url in seen:
                 continue
             seen.add(url)
+            if not sense.keep(url, f"{r.get('title', '')} {r.get('snippet', '')}")[0]:
+                continue  # fake sites, scams and "get rich quick" pages are never offered as lessons
             kind = "video" if re.search(r"youtube\.com|youtu\.be", url) else "course" if re.search(r"course|coursera|edx|udemy|freecodecamp|khanacademy|cs50", url, re.I) else "read"
-            items.append({"title": _clean(r["title"], 140), "url": url, "kind": kind, "good": bool(_GOOD_SITES.search(url))})
-    items.sort(key=lambda i: (not i["good"], ["video", "course", "read"].index(i["kind"])))
+            items.append({"title": _clean(r["title"], 140), "url": url, "kind": kind,
+                          "good": bool(_GOOD_SITES.search(url)) or sense.source_quality(url)[0] >= 0.85})
+    items.sort(key=lambda i: (not i["good"], -sense.source_quality(i["url"])[0], ["video", "course", "read"].index(i["kind"])))
     picked: list[dict] = []
     for kind in ("video", "course", "read"):  # one of each first, then the rest
         picked += [i for i in items if i["kind"] == kind][:1]

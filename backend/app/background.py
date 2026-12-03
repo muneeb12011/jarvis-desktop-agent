@@ -36,7 +36,16 @@ _said: dict[str, float] = {}
 
 
 def on() -> bool:
-    return str(getattr(config, "BACKGROUND_MODE", "off")).lower() == "on"
+    if str(getattr(config, "BACKGROUND_MODE", "off")).lower() == "on":
+        return True
+    # A computer with no screen (a Linux server, a headless box) can only do web work in Zuvo's own (headless)
+    # Chrome, so it is always on there.
+    try:
+        from . import platforms
+
+        return platforms.gate_on() and not platforms.machine().has_screen
+    except Exception:
+        return False
 
 
 def _say(text: str) -> None:

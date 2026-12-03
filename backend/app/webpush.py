@@ -123,20 +123,40 @@ class Vapid:
             if self._key is not None:
                 return self._key
             if self.path.exists():
-                self._key = serialization.load_pem_private_key(self.path.read_bytes(), password=None)
+                raw = self.path.read_bytes()
+                if raw.startswith(b"-----BEGIN"):  # an older install kept it readable: encrypt it now, same key
+                    self._key = serialization.load_pem_private_key(raw, password=None)
+                    self._seal(raw)
+                else:
+                    from . import keystore
+
+                    self._key = serialization.load_pem_private_key(keystore.unprotect(raw), password=None)
             else:
                 key = ec.generate_private_key(ec.SECP256R1())
                 pem = key.private_bytes(
                     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
                 )
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                self.path.write_bytes(pem)
-                try:
-                    os.chmod(self.path, 0o600)
-                except OSError:
-                    pass
+                self._seal(pem)
                 self._key = key
             return self._key
+
+    def _seal(self, pem: bytes) -> None:
+        """Keep the push signing key encrypted to this Windows account (DPAPI), like the API keys: a copy of the
+        file can't be used to send fake notifications to your phones."""
+        try:
+            from . import keystore
+
+            data = keystore.protect(pem)
+        except Exception:
+            data = pem
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
 
     def public_key(self) -> str:
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat

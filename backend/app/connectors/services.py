@@ -342,7 +342,7 @@ def _repo(value: str) -> str:
     v = m.group(1) if m else v
     v = v.removesuffix(".git")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", v):
-        raise ApiError("Give the repository as owner/name, e.g. muneeb/jarvis.")
+        raise ApiError("Give the repository as owner/name, e.g. sam/jarvis.")
     return v
 
 

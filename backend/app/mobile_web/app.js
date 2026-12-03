@@ -84,6 +84,7 @@ catch { /* not supported */ } }
 const S = {
     token: store.get("token"),
     name: "Zuvo",
+    user: "",
     device: { id: "", name: "" },
     busy: false,
     agentState: "idle",
@@ -101,7 +102,7 @@ const S = {
     conns: [],
     reminders: [],
     intel: null,
-    tab: "chat",
+    tab: "home",
     mode: (store.get("mode") || "do"),
     speak: store.get("speak") !== "0", // on unless you turned it off: on the PC you couldn't hear the replies
     autoSend: store.get("autosend") !== "0",
@@ -228,6 +229,7 @@ function connect() {
     };
     sock.onmessage = (ev) => {
         lastMessage = Date.now();
+        markSeen();
         let m;
         try {
             m = JSON.parse(ev.data);
@@ -274,6 +276,7 @@ function setLink(state) {
     pill.textContent = state === "online" ? (location.protocol === "https:" ? "Secure" : "Wi-Fi") : state === "offline" ? "Offline" : "…";
     $("orb").classList.toggle("off", state !== "online");
     renderStatus();
+    renderHome();
 }
 function renderStatus() {
     const line = $("statusLine");
@@ -300,6 +303,7 @@ function onMessage(m) {
             retry = 0;
             S.online = true;
             S.name = m.name || "Zuvo";
+            S.user = String(m.user || "").trim().split(/\s+/)[0] || "";
             S.device = m.device || S.device;
             S.busy = !!m.busy;
             S.brain = m.brain || "";
@@ -337,6 +341,9 @@ function onMessage(m) {
             send({ type: "prefs", screenshots: $("agentShots").checked });
             if (!S.pushOn && S.pushAvailable && pushSupported() && Notification.permission === "granted")
                 subscribePush(true);
+            markSeen();
+            officeLoad();
+            renderHome();
             return;
         case "state":
             S.agentState = m.state || "idle";
@@ -386,6 +393,9 @@ function onMessage(m) {
             return;
         case "rejected":
             toast(m.reason || "Not allowed.", true);
+            return;
+        case "office":
+            onOffice(m);
             return;
         case "intel":
             if (m.error)
@@ -1677,8 +1687,411 @@ function renderPhone() {
     else
         banner.hidden = true;
 }
+const O = {
+    view: {}, loadedAt: 0, diaryWhen: "", diaryText: "", away: null, fixing: false, editing: new Set(), pcAlerts: store.get("pcalerts") !== "0",
+};
+let homeTimer = 0;
+let seenSaved = 0;
+function markSeen() {
+    const now = Date.now();
+    if (now - seenSaved > 20000) {
+        seenSaved = now;
+        store.set("lastseen", String(Math.floor(now / 1000)));
+    }
+}
+function officeLoad(op = "overview", extra = {}) {
+    if (!S.online)
+        return false;
+    if (!ws || ws.readyState !== WebSocket.OPEN)
+        return false;
+    ws.send(JSON.stringify({ type: "office", op, ...extra }));
+    return true;
+}
+function homeLoop() {
+    clearTimeout(homeTimer);
+    if (S.tab !== "home")
+        return;
+    officeLoad();
+    homeTimer = window.setTimeout(homeLoop, 60000);
+}
+function onOffice(m) {
+    if (m.error)
+        toast(m.error, true);
+    if (m.op === "overview") {
+        O.view = m;
+        O.loadedAt = Date.now();
+    }
+    if (m.drafts)
+        O.view.drafts = m.drafts;
+    if (m.autopilot)
+        O.view.autopilot = m.autopilot;
+    if (m.unfinished)
+        O.view.unfinished = m.unfinished;
+    if (m.op === "diary" && typeof m.text === "string") {
+        O.diaryText = m.text;
+    }
+    if (m.away) {
+        O.away = m.away;
+        O.fixing = false;
+        renderAway();
+    }
+    if (m.away_fix) {
+        if (m.away_fix.done.length)
+            toast(m.away_fix.done.join(" "));
+        if (m.away_fix.failed.length)
+            toast(m.away_fix.failed.join(" "), true);
+    }
+    if (typeof m.pc_alerts === "boolean") {
+        O.pcAlerts = m.pc_alerts;
+        store.set("pcalerts", m.pc_alerts ? "1" : "0");
+        renderAway();
+    }
+    renderHome();
+}
+/** Ask the PC through chat, so the agent does it with the usual approvals here on the phone. */
+function askPC(text) {
+    if (!send({ type: "chat", text, images: [], files: [] }))
+        return;
+    S.askedAt = Date.now();
+    addFeed({ type: "you", text, device: S.device.id });
+    setLive("Sending…");
+    setTab("chat");
+}
+function homeCard(title, icon, extra) {
+    const card = h("section", "card hcard");
+    const head = h("div", "hhead");
+    const t = h("h3", "", title);
+    t.prepend(h("span", "hicon", icon));
+    head.append(t);
+    if (extra)
+        head.append(extra);
+    const body = h("div", "hbody");
+    card.append(head, body);
+    return { card, body };
+}
+function stat(label, value, cls = "") {
+    const d = h("div", "stat " + cls);
+    d.append(h("b", "", value), h("span", "", label));
+    return d;
+}
+function timeOf(ts) {
+    if (!ts)
+        return "";
+    const d = new Date(ts * 1000);
+    const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const today = new Date();
+    if (d.toDateString() === today.toDateString())
+        return t;
+    const y = new Date(Date.now() - 86400000);
+    if (d.toDateString() === y.toDateString())
+        return `${t} yesterday`;
+    return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + ", " + t;
+}
+const QI = {
+    screen: '<rect x="3" y="4" width="18" height="12.5" rx="2.5"/><path d="M9 20.5h6M12 16.5v4"/>',
+    lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7"/>',
+    day: '<path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 19 20.5H5A1.5 1.5 0 0 1 3.5 19V6A1.5 1.5 0 0 1 5 4.5z"/><path d="M3.5 9.5h17M8 2.8v3.4M16 2.8v3.4M7.5 13.5h4"/>',
+    ask: '<path d="M12 3.5l1.9 4.6 4.6 1.9-4.6 1.9L12 16.5l-1.9-4.6L5.5 10l4.6-1.9z"/><path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+};
+function quickTile(label, icon, onClick) {
+    const b = h("button", "qtile");
+    b.type = "button";
+    const ic = h("span", "qicon");
+    ic.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>`;
+    b.append(ic, h("span", "qlabel", label));
+    b.addEventListener("click", onClick);
+    return b;
+}
+function renderGreeting() {
+    const tab = $("tab-home");
+    let g = document.getElementById("homeGreet");
+    if (!g) {
+        g = h("div", "greet");
+        g.id = "homeGreet";
+        g.append(h("span", "eyebrow"), h("h1", "greetTitle"), h("p", "greetSub"));
+        tab.prepend(g);
+    }
+    const now = new Date();
+    const hr = now.getHours();
+    const part = hr < 5 ? "Good night" : hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : hr < 22 ? "Good evening" : "Good night";
+    g.children[0].textContent = now.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+    g.children[1].textContent = S.user ? `${part}, ${S.user}` : part;
+    const bits = [];
+    const waiting = S.confirms.size + S.proofs.size + S.urgent.size;
+    if (!S.online)
+        bits.push("Your PC is out of reach right now");
+    else {
+        if (waiting)
+            bits.push(`${waiting} waiting for you`);
+        const drafts = (O.view.drafts || []).filter((d) => d.text || d.problem).length;
+        if (drafts)
+            bits.push(`${drafts} ${drafts === 1 ? "reply" : "replies"} to check`);
+        const running = [...S.jobs.values()].filter((j) => /running|queued|planning/.test(j.status || "") && !j.ended).length;
+        if (running)
+            bits.push(`${running} task${running === 1 ? "" : "s"} running`);
+        if (!bits.length)
+            bits.push("Everything is calm. Nothing needs you.");
+    }
+    g.children[2].textContent = bits.join(" · ");
+}
+function renderHero() {
+    const hero = $("pcHero");
+    const pc = O.view.pc;
+    const seen = Number(store.get("lastseen") || 0);
+    hero.classList.toggle("off", !S.online);
+    const title = $("pcTitle"), sub = $("pcSub"), stats = $("pcStats"), acts = $("pcActions");
+    stats.replaceChildren();
+    acts.replaceChildren();
+    if (!S.online) {
+        title.textContent = ws ? "Connecting to your PC…" : "Can't reach your PC";
+        sub.textContent = seen ? `Last seen ${ago(seen)} (${timeOf(seen)}).` : "It hasn't answered yet.";
+        const tips = h("ul", "tips");
+        [
+            "Is the PC on and awake? If it's off, nothing can reach it until it's switched on.",
+            "Away from home: is the Tailscale app on this phone switched on, with the same account as the PC?",
+            "Is Zuvo running on the PC? It starts with Windows when that's on.",
+        ].forEach((t) => tips.append(h("li", "", t)));
+        stats.append(tips);
+        acts.append(button("Try again", "btn small", () => { retry = 0; connect(); }));
+        return;
+    }
+    title.textContent = pc ? `${pc.name || "Your PC"} is on` : "Your PC is on";
+    sub.textContent = pc?.zuvo_since_text ? `Zuvo running since ${pc.zuvo_since_text}` : "Zuvo is running";
+    if (pc) {
+        if (pc.boot)
+            stats.append(stat("Started", timeOf(pc.boot)));
+        if (pc.battery !== null && pc.battery !== undefined)
+            stats.append(stat(pc.plugged ? "Charging" : "Battery", `${pc.battery}%`, !pc.plugged && pc.battery < 25 ? "warn" : ""));
+        stats.append(stat("Now", S.busy || S.agentState !== "idle" ? "Working" : "Free", S.busy || S.agentState !== "idle" ? "busy" : "ok"));
+        if (pc.was_off) {
+            const w = h("p", "hint", `Was off or asleep ${pc.was_off}.`);
+            stats.append(w);
+        }
+    }
+    acts.append(quickTile("Screen", QI.screen, () => setTab("screen")), quickTile("Lock PC", QI.lock, () => { if (confirm("Lock your PC now?"))
+        control("lock_pc"); }), quickTile("My day", QI.day, () => askPC("What did I do today? Use the diary.")), quickTile("Ask", QI.ask, () => { setTab("chat"); setTimeout(() => $("input")?.focus(), 250); }));
+}
+function renderHome() {
+    if (!$("tab-home"))
+        return;
+    renderGreeting();
+    renderHero();
+    if (O.editing.size)
+        return; // don't wipe a WhatsApp reply being edited
+    const box = $("homeCards");
+    box.replaceChildren();
+    if (!S.online && !O.loadedAt)
+        return;
+    const v = O.view;
+    // Needs you: approvals waiting
+    const waiting = S.confirms.size + S.proofs.size + S.urgent.size;
+    if (waiting) {
+        const c = h("button", "card hcard needs");
+        c.type = "button";
+        c.append(h("b", "", `${waiting} waiting for you`), h("span", "", "Approve or deny in Chat"));
+        c.addEventListener("click", () => setTab("chat"));
+        box.append(c);
+    }
+    // WhatsApp drafts
+    const drafts = (v.drafts || []).filter((d) => d.text || d.problem);
+    if (drafts.length) {
+        const { card, body } = homeCard("WhatsApp replies to check", "💬", h("span", "count", String(drafts.length)));
+        drafts.slice(0, 6).forEach((d) => {
+            const it = h("div", "draft" + (d.urgent ? " hot" : ""));
+            const top = h("div", "dtop");
+            top.append(h("b", "", d.chat));
+            if (d.urgent)
+                top.append(h("span", "tag bad", "Urgent"));
+            it.append(top, h("p", "their", "“" + d.their + "”"));
+            if (d.context)
+                it.append(h("p", "hint", d.context));
+            if (d.text) {
+                const ta = h("textarea", "dtext");
+                ta.value = d.text;
+                ta.rows = 3;
+                ta.addEventListener("focus", () => O.editing.add(d.id));
+                ta.addEventListener("blur", () => setTimeout(() => O.editing.delete(d.id), 400));
+                it.append(ta);
+                const row = h("div", "row");
+                row.append(button("Discard", "ghost small", () => officeLoad("draft_discard", { id: d.id })), button("Send", "btn small", () => {
+                    const t = ta.value.trim();
+                    if (t !== d.text)
+                        officeLoad("draft_edit", { id: d.id, text: t });
+                    askPC(`Send WhatsApp draft ${d.id} to ${d.chat}` + (t !== d.text ? ` with this text: ${t}` : "") + ".");
+                }));
+                it.append(row);
+            }
+            else {
+                it.append(h("p", "hint", d.problem || "No draft yet."));
+                it.append(button("Write it with Zuvo", "ghost small", () => askPC(`Help me reply to ${d.chat} on WhatsApp. They wrote: ${d.their}`)));
+            }
+            body.append(it);
+        });
+        box.append(card);
+    }
+    // Money
+    const mo = v.money;
+    if (mo) {
+        const { card, body } = homeCard("Money this month", "₨");
+        const g = h("div", "stats");
+        const cut = (x) => x.replace(/\.00$/, "");
+        g.className = "stats money";
+        g.append(stat(`${mo.sales} sale${mo.sales === 1 ? "" : "s"}`, cut(mo.total)), stat("Received", cut(mo.paid), "ok"), stat("Owed to you", cut(mo.owed), mo.overdue_count ? "warn" : ""));
+        body.append(g);
+        if (mo.overdue.length) {
+            body.append(h("div", "sub", `Overdue (${mo.overdue_count})`));
+            mo.overdue.forEach((o) => {
+                const r = h("div", "line");
+                r.append(h("span", "", `${o.customer} · ${o.number}`), h("span", "warnText", `${o.owed.replace(/\.00$/, "")} · ${o.days} d late`));
+                r.append(button("Chase", "ghost small", () => askPC(`Draft a polite payment reminder to ${o.customer} for invoice ${o.number} (${o.owed}, ${o.days} days late). Show it to me before sending.`)));
+                body.append(r);
+            });
+        }
+        if (mo.followups.length) {
+            body.append(h("div", "sub", "Follow-ups due"));
+            mo.followups.forEach((f) => {
+                const r = h("div", "line");
+                r.append(h("span", "", `${f.customer}${f.name ? " · " + f.name : ""}`), h("span", "hint", f.next || (f.late ? `${f.late} d late` : "today")));
+                r.append(button("Do it", "ghost small", () => askPC(`Help me follow up with ${f.customer}${f.next ? ": " + f.next : ""}.`)));
+                body.append(r);
+            });
+        }
+        if (!mo.sales && !mo.overdue.length)
+            body.append(h("p", "hint", "No sales recorded this month yet. Invoices Zuvo makes are added by themselves."));
+        box.append(card);
+    }
+    // Unfinished
+    const un = v.unfinished || [];
+    if (un.length) {
+        const { card, body } = homeCard("Left unfinished", "⏸");
+        un.forEach((t) => {
+            const it = h("div", "task");
+            it.append(h("b", "", t.goal), h("span", "hint", `${t.when} · ${t.status} · ${t.done} step${t.done === 1 ? "" : "s"} done` + (t.note ? ` · ${t.note}` : "")));
+            const row = h("div", "row");
+            row.append(button("Drop", "ghost small", () => officeLoad("task_drop", { id: t.id })), button("Continue", "btn small", () => askPC(`Continue task ${t.id}: ${t.goal}`)));
+            it.append(row);
+            body.append(it);
+        });
+        box.append(card);
+    }
+    // Today (diary)
+    {
+        const chips = h("div", "chips");
+        [["Today", "today"], ["Yesterday", "yesterday"], ["This week", "this week"], ["Last month", "last month"]].forEach(([label, when]) => {
+            const c = button(label, "chip" + (O.diaryWhen === when ? " on" : ""), () => { O.diaryWhen = when; O.diaryText = "Loading…"; renderHome(); officeLoad("diary", { when }); });
+            chips.append(c);
+        });
+        const { card, body } = homeCard("Diary", "📖");
+        body.append(chips);
+        const text = O.diaryWhen ? O.diaryText : (v.today?.empty ? "Nothing yet today." : (v.today?.text || ""));
+        const pre = h("div", "diary");
+        text.split("\n").filter(Boolean).forEach((ln) => pre.append(h("p", ln.startsWith("  - ") ? "dl bul" : "dl", ln.replace(/^ {2}- /, ""))));
+        body.append(pre);
+        const f = h("form", "row dsearch");
+        const inp = h("input");
+        inp.placeholder = "A day (2 Nov, Monday) or a word (K-Electric)";
+        inp.maxLength = 80;
+        f.append(inp, button("Find", "ghost small", () => f.requestSubmit()));
+        f.addEventListener("submit", (e) => {
+            e.preventDefault();
+            const q = inp.value.trim();
+            if (!q)
+                return;
+            const isDay = /\d|today|yesterday|week|month|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec/i.test(q);
+            O.diaryWhen = q;
+            O.diaryText = "Loading…";
+            renderHome();
+            officeLoad("diary", isDay ? { when: q } : { search: q });
+        });
+        body.append(f);
+        box.append(card);
+    }
+    // Autopilot
+    const ap = v.autopilot;
+    if (ap) {
+        const { card, body } = homeCard("Autopilot", "🛫", h("span", "tag " + (ap.on ? "ok" : ""), ap.on ? "On" : "Off"));
+        const sw = (label, key, hint) => {
+            const l = h("label", "switch");
+            const i = h("input");
+            i.type = "checkbox";
+            i.checked = !!ap[key];
+            i.addEventListener("change", () => officeLoad("autopilot", { changes: { [key]: i.checked } }));
+            const s = h("span", "", label);
+            s.append(h("small", "", hint));
+            l.append(i, s);
+            return l;
+        };
+        body.append(sw("Autopilot", "on", `Watches ${ap.folders.join(", ") || "Downloads"} for bank statements and attendance files`), sw("Draft WhatsApp replies", "whatsapp", "You check and send them here"), sw("Record sure bank payments by itself", "auto_apply", "Only exact matches; the rest waits for you"));
+        if (ap.log.length) {
+            const d = h("details", "intelMore");
+            d.append(h("summary", "", "Recent"));
+            ap.log.slice().reverse().forEach((l) => d.append(h("p", "hint mono", l)));
+            body.append(d);
+        }
+        box.append(card);
+    }
+    // Office runs
+    const of = v.office;
+    if (of && (of.bank || of.payroll)) {
+        const { card, body } = homeCard("Office work", "🗂");
+        if (of.bank) {
+            const r = h("div", "line");
+            r.append(h("span", "", `Bank · ${of.bank.file || "statement"}`), h("span", "hint", `${of.bank.matched} matched` + (of.bank.problems ? ` · ${of.bank.problems} to check` : "") + ` · ${of.bank.when}`));
+            r.append(button("Open", "ghost small", () => askPC(`Show me bank reconciliation ${of.bank.id}: what's matched and what needs me.`)));
+            body.append(r);
+        }
+        if (of.payroll) {
+            const r = h("div", "line");
+            r.append(h("span", "", `Payroll · ${of.payroll.month}`), h("span", "hint", `${of.payroll.people} people · net ${of.payroll.net} · ${of.payroll.closed ? "closed" : "draft"}`));
+            r.append(button("Open", "ghost small", () => askPC(`Show me payroll ${of.payroll.id} and anything that needs checking.`)));
+            body.append(r);
+        }
+        box.append(card);
+    }
+    if (O.loadedAt)
+        box.append(h("p", "hint center", `Updated ${new Date(O.loadedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`));
+}
+function renderAway() {
+    const list = $("awayList");
+    if (!list)
+        return;
+    const sw = $("optPcAlerts");
+    if (sw)
+        sw.checked = O.pcAlerts;
+    list.replaceChildren();
+    const a = O.away;
+    const onTs = location.hostname.endsWith(".ts.net");
+    $("awayLead").textContent = onTs
+        ? "This phone is using your private Tailscale address, so it works on Wi-Fi, mobile data, in any city."
+        : "Reach your PC from another city over Tailscale, a private network between your own devices (nothing is opened to the internet).";
+    if (!a) {
+        list.append(h("li", "empty", S.online ? "Checking…" : "Connect to your PC to check."));
+        return;
+    }
+    a.items.forEach((i) => {
+        const li = h("li", "check " + (i.ok ? "ok" : "bad"));
+        li.append(h("span", "mark", i.ok ? "✓" : "!"));
+        const t = h("div", "");
+        t.append(h("b", "", i.label));
+        if (!i.ok)
+            t.append(h("span", "hint", i.fix));
+        li.append(t);
+        list.append(li);
+    });
+    const fix = $("awayFix");
+    fix.hidden = a.ready || !a.items.some((i) => !i.ok && i.auto);
+    fix.disabled = O.fixing;
+    fix.textContent = "Fix it (asks you first)";
+    const addr = $("awayAddr");
+    addr.replaceChildren();
+    if (a.address && !onTs) {
+        addr.append(h("span", "", "Then open "), Object.assign(h("a", "", a.address), { href: a.address + "/" }), h("span", "", " on this phone with Tailscale on, and pair once more there (Settings > Phone on the PC, pick the Tailscale address)."));
+    }
+    else if (a.ready)
+        addr.textContent = "All set.";
+}
 // ------------------------------------------------------------------ tabs
-const TAB_ORDER = ["chat", "tasks", "screen", "more"];
+const TAB_ORDER = ["home", "chat", "tasks", "screen", "more"];
 function setTab(tab) {
     const from = TAB_ORDER.indexOf(S.tab), to = Math.max(0, TAB_ORDER.indexOf(tab));
     const changed = S.tab !== tab;
@@ -1708,12 +2121,22 @@ function setTab(tab) {
         const f = $("feed");
         f.scrollTop = f.scrollHeight;
     }
+    if (tab === "home") {
+        renderHome();
+        homeLoop();
+    }
+    else
+        clearTimeout(homeTimer);
 }
 function setPane(pane) {
     document.querySelectorAll("#moreSeg button").forEach((b) => b.classList.toggle("on", b.dataset.pane === pane));
     document.querySelectorAll(".pane").forEach((p) => (p.hidden = p.id !== "pane-" + pane));
     if (pane === "memories")
         loadMemories();
+    if (pane === "phone") {
+        renderAway();
+        officeLoad("away");
+    }
 }
 function setMode(mode) {
     S.mode = mode;
@@ -1736,6 +2159,12 @@ function autoGrow() {
 }
 // ------------------------------------------------------------------ wiring
 function wire() {
+    $("awayFix").addEventListener("click", () => {
+        // Through Zuvo, so the PC asks for your approval here first (the phone can't change PC settings on its own).
+        askPC("Set up my PC so this phone can reach it from anywhere: phone_away with action fix.");
+    });
+    $("awayRecheck").addEventListener("click", () => { O.away = null; renderAway(); officeLoad("away"); });
+    $("optPcAlerts").addEventListener("change", (e) => officeLoad("pc_alerts", { on: e.target.checked }));
     $("pairForm").addEventListener("submit", pair);
     $("composer").addEventListener("submit", (e) => {
         e.preventDefault();
@@ -1992,8 +2421,12 @@ function wire() {
         const d = e.data || {};
         if (d.type === "open" && d.message?.kind === "confirm")
             setTab("chat");
-        if (d.type === "open" && (d.message?.kind === "question" || d.message?.kind === "done"))
+        if (d.type === "open" && ["question", "done", "alert"].includes(d.message?.kind))
             setTab("chat");
+        if (d.type === "open" && d.reply) {
+            setTab("chat");
+            $("input")?.focus();
+        }
         if (d.type === "open" && d.message?.kind === "urgent")
             renderUrgent();
     });
@@ -2009,6 +2442,8 @@ function readLaunchParams() {
     const tab = q.get("tab");
     if (tab && ["chat", "tasks", "screen", "more"].includes(tab))
         setTab(tab);
+    if (q.get("reply"))
+        setTimeout(() => $("input")?.focus(), 300);
     if (q.get("talk")) {
         setMode("talk");
         setTab("chat");
@@ -2024,6 +2459,7 @@ function startApp() {
     renderTasks();
     renderPhone();
     setMode(S.mode);
+    setTab(S.tab);
     readLaunchParams();
     connect();
 }

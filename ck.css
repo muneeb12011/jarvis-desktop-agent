@@ -1,0 +1,20 @@
+/* Settings > Check everything (checkup-ui.ts) */
+.ckGroup .ckSummary { font-size: 11.5px; color: var(--good); }
+.ckGroup .ckSummary.bad { color: var(--danger); }
+.ckRun { margin: 4px 0 10px; padding: 8px 16px; border-radius: 999px; border: 1px solid var(--accent-ring);
+  background: var(--accent-soft); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.ckRun:hover:not(:disabled) { background: var(--accent); color: #111; }
+.ckRun:disabled { opacity: .7; cursor: progress; }
+.ckList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ckItem { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, 0.025); }
+.ckDot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; margin-top: 5px; background: var(--text-3); }
+.ckItem.ok .ckDot { background: var(--good); box-shadow: 0 0 8px var(--good-soft); }
+.ckItem.bad { border-color: rgba(255, 92, 122, 0.35); }
+.ckItem.bad .ckDot { background: var(--danger); box-shadow: 0 0 8px var(--danger-soft); }
+.ckMain { min-width: 0; flex: 1; }
+.ckTitle { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.ckArea { font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); }
+.ckName { font-weight: 600; color: var(--text); }
+.ckDetail { font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.ckFix { font-size: 12px; color: var(--accent); margin-top: 2px; }

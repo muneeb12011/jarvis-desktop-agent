@@ -71,12 +71,12 @@ def test_add_file_checks(tmp_path):
 
 def test_discover_finds_cv_files_by_name(tmp_path):
     (tmp_path / "Docs").mkdir()
-    cv(tmp_path / "Docs", "Muneeb_CV_2026.pdf", "x")
+    cv(tmp_path / "Docs", "Sam_CV_2026.pdf", "x")
     cv(tmp_path / "Docs", "resume-final.docx", "x")
     cv(tmp_path / "Docs", "invoice.pdf", "x")
     cv(tmp_path / "Docs", "cvsetup.exe", "x")
     found = appkit.discover([tmp_path / "Docs"])
-    assert {p.split("/")[-1] for p in found} == {"Muneeb_CV_2026.pdf", "resume-final.docx"}
+    assert {p.split("/")[-1] for p in found} == {"Sam_CV_2026.pdf", "resume-final.docx"}
 
 
 def test_prompt_block_rules():

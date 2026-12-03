@@ -155,6 +155,7 @@ def test_without_a_batch_the_normal_cap_still_applies(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "VERIFY", "off")
     monkeypatch.setattr(config, "MAX_AGENT_STEPS", 3)
     monkeypatch.setattr(outreach, "step_allowance", lambda: 0)
+    monkeypatch.setenv("JARVIS_TASKSTATE", "off")  # progress-earned steps are tested in test_autonomy_core.py
     turns = [
         AssistantTurn(
             text="",

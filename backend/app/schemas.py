@@ -24,6 +24,7 @@ __all__ = [
     "StopMessage",
     "TalkMessage",
     "TalkStopMessage",
+    "TalkPrefetchMessage",
     "HUD_ACTIONS",
     "parse_client_message",
 ]
@@ -100,6 +101,13 @@ class TalkStopMessage(BaseModel):
     type: Literal["talk_stop"]
 
 
+class TalkPrefetchMessage(BaseModel):
+    """Talk mode: an early transcript during a pause that sounds final. The reply starts early (talk.prefetch_start)."""
+
+    type: Literal["talk_prefetch"]
+    text: str = Field(default="", max_length=2000)  # empty: you carried on talking, drop the early answer
+
+
 class ConfirmMessage(BaseModel):
     type: Literal["confirm"]
     id: str = Field(min_length=1, max_length=64)
@@ -156,12 +164,14 @@ HUD_ACTIONS = Literal[
     "profile_save",
     "provider_test",
     "provider_save",
+    "hotpatch_check",
     "provider_models",
     "connection_save",
     "connection_enable",
     "connection_health",
     "connection_watch",
     "connection_test",
+    "settings_checkup",
     "connection_disconnect",
     "connection_signin",
     "autonomy_set",
@@ -210,6 +220,13 @@ HUD_ACTIONS = Literal[
     "trace_export",
     "trace_alerts",
     "trace_alerts_ack",
+    # Office & sales (office-ui.ts, main._office_action).
+    "office_get",
+    "office_save_business",
+    "office_places_key",
+    "office_app_delete",
+    "office_playbook_delete",
+    "office_playbook_run",
 ]
 
 
@@ -234,6 +251,7 @@ ClientMessage = (
     | ActionMessage
     | TalkMessage
     | TalkStopMessage
+    | TalkPrefetchMessage
 )
 
 _ACTION_NAMES: frozenset[str] = frozenset(get_args(HUD_ACTIONS))
@@ -251,6 +269,7 @@ _SCHEMAS: dict[str, type[BaseModel]] = {
     "action": ActionMessage,
     "talk": TalkMessage,
     "talk_stop": TalkStopMessage,
+    "talk_prefetch": TalkPrefetchMessage,
 }
 
 

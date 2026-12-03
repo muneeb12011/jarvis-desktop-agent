@@ -568,7 +568,12 @@ def voice_for(script: str, english_voice: str | None = None) -> str:
     return config.TTS_VOICE_UR if script == "ur" else (english_voice or config.TTS_VOICE)
 
 
-async def _speak_run(text: str, voice: str, rate: str | None) -> bytes:
+def _pitch(pitch: str | None) -> dict:
+    """Only pass a pitch when it changes something, so older edge-tts versions keep working."""
+    return {"pitch": pitch} if pitch and pitch not in ("+0Hz", "0Hz", "-0Hz") else {}
+
+
+async def _speak_run(text: str, voice: str, rate: str | None, pitch: str | None = None) -> bytes:
     """One stretch of one language. A voice that doesn't exist falls back to a known one instead of staying silent."""
     import edge_tts
 
@@ -579,7 +584,7 @@ async def _speak_run(text: str, voice: str, rate: str | None) -> bytes:
     for name in dict.fromkeys((voice, *_fallbacks(text))):
         try:
             buf = bytearray()
-            async for chunk in edge_tts.Communicate(text, name, rate=rate or config.TTS_RATE).stream():
+            async for chunk in edge_tts.Communicate(text, name, rate=rate or config.TTS_RATE, **_pitch(pitch)).stream():
                 if chunk.get("type") == "audio":
                     buf.extend(chunk["data"])
             if buf:
@@ -593,16 +598,16 @@ async def _speak_run(text: str, voice: str, rate: str | None) -> bytes:
     return b""
 
 
-async def synthesize(text: str, voice: str | None = None, rate: str | None = None) -> bytes:
+async def synthesize(text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None) -> bytes:
     spoken = clean_for_speech(text)
     if not spoken:
         return b""
-    runs = languages.split_by_script(spoken) or [("en", spoken)]
-    parts = await asyncio.gather(*(_speak_run(t, voice_for(s, voice), rate) for s, t in runs))
+    runs = languages.speech_runs(spoken) or [("en", spoken)]
+    parts = await asyncio.gather(*(_speak_run(t, voice_for(s, voice), rate, pitch) for s, t in runs))
     return b"".join(parts)  # MP3 streams join end to end
 
 
-async def _stream_run(text: str, voice: str, rate: str | None):
+async def _stream_run(text: str, voice: str, rate: str | None, pitch: str | None = None):
     """Audio for one stretch of one language, piece by piece as the voice service sends it."""
     import edge_tts
 
@@ -613,7 +618,7 @@ async def _stream_run(text: str, voice: str, rate: str | None):
     for name in dict.fromkeys((voice, *_fallbacks(text))):
         sent = False
         try:
-            async for chunk in edge_tts.Communicate(text, name, rate=rate or config.TTS_RATE).stream():
+            async for chunk in edge_tts.Communicate(text, name, rate=rate or config.TTS_RATE, **_pitch(pitch)).stream():
                 if chunk.get("type") == "audio" and chunk.get("data"):
                     sent = True
                     yield chunk["data"]
@@ -630,12 +635,12 @@ async def _stream_run(text: str, voice: str, rate: str | None):
     logger.warning("Speech failed for voice %s: %s", voice, last)
 
 
-async def synthesize_stream(text: str, voice: str | None = None, rate: str | None = None):
+async def synthesize_stream(text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None):
     """Like synthesize(), but yields the MP3 bytes as they arrive, so playback can start right away."""
     spoken = clean_for_speech(text)
     if not spoken:
         return
-    runs = languages.split_by_script(spoken) or [("en", spoken)]
+    runs = languages.speech_runs(spoken) or [("en", spoken)]
     for script, part in runs:
-        async for piece in _stream_run(part, voice_for(script, voice), rate):
+        async for piece in _stream_run(part, voice_for(script, voice), rate, pitch):
             yield piece

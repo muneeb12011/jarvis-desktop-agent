@@ -2,6 +2,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _act_like_the_windows_desktop(monkeypatch):
+    """Most tests describe Zuvo on a Windows desktop (PowerShell rules, screen tools). They run on Linux machines
+    without a screen too, so by default they see a Windows desktop. tests/test_platforms.py turns this off to test
+    the real macOS/Linux behaviour (platforms.py, the bash shell, headless Chrome)."""
+    monkeypatch.setenv("JARVIS_PLATFORM_GATE", "off")
+    monkeypatch.setenv("JARVIS_SHELL_DIALECT", "powershell")
+
+
+@pytest.fixture(autouse=True)
 def _no_live_model_probe(monkeypatch):
     """Testing a key also sends the chosen model one tiny chat request. Keep that off the network in tests;
     tests that care about it patch onboarding._probe themselves."""
@@ -95,3 +104,22 @@ def _private_contacted_list(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(recipients, "STATE", recipients._State())
     # On Windows the real read looks at whatever chat is on the screen right now: tests never read the screen.
     monkeypatch.setattr(recipients, "READ", lambda: recipients.Chat())
+
+
+@pytest.fixture(autouse=True)
+def _brains_switched_off_reset(monkeypatch):
+    """Settings' "switched off" brain list is process-wide; one test turning a brain off must not leak."""
+    from app import config
+
+    monkeypatch.setattr(config, "LLM_OFF", [], raising=False)
+    monkeypatch.delenv("LLM_OFF", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _private_job_queue(tmp_path_factory, monkeypatch):
+    """The persistent job queue and exactly-once ledger (jobstore.py) use a throwaway database in tests."""
+    from app import jobstore
+
+    path = tmp_path_factory.mktemp("jobqueue") / "jobqueue.db"
+    monkeypatch.setattr(jobstore, "_path", lambda: path)

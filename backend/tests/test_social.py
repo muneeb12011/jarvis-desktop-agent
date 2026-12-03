@@ -60,14 +60,14 @@ def test_meta_connect_finds_page_and_instagram(monkeypatch):
     fake = FakeApi(
         {
             ("GET", "instagram_business_account"): {},  # never matched: path is the page id
-            ("GET", "me"): {"id": "555", "name": "Muneeb Web Studio"},
+            ("GET", "me"): {"id": "555", "name": "Sam's Web Studio"},
             ("GET", "555"): {"instagram_business_account": {"id": "777"}},
         }
     )
     monkeypatch.setattr(type(conn), "make_api", lambda self, c: fake)
     conn.close()
     out = connectors.save("meta", {"token": "EAAG-secret-token-123"})
-    assert out["ok"] and "Muneeb Web Studio" in out["message"]
+    assert out["ok"] and "Sam's Web Studio" in out["message"]
     creds = vault.get("meta")
     assert creds["page_id"] == "555" and creds["ig_id"] == "777"
     assert {"fb_publish_post", "fb_reply_comment", "ig_publish_photo", "ig_reply_comment"} <= set(REGISTRY)

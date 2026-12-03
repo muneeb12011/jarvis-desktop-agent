@@ -123,3 +123,19 @@ backend/crashes/
 backend/patches/
 backend/emailed.json
 backend/contacted.json
+Zuvo-Overview.pdf
+Zuvo-Overview.docx
+
+# Private runtime files: CV/portfolio kit, personal tool rules, usage meter, task/presence state
+backend/appkit.json
+backend/tool_policy.json
+backend/business.json
+backend/meter.json
+backend/continuity.json
+backend/pc_presence.json
+backend/smallbiz/
+backend/sales/
+backend/phone_tls/
+backend/logs/
+backend/data/
+release/

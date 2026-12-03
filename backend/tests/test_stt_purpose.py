@@ -8,10 +8,10 @@ from app import config, voice
 
 def test_dictation_uses_punctuated_hint_and_vocab(monkeypatch):
     seen = []
-    monkeypatch.setattr(config, "STT_WORDS", "Muneeb, Shopify\nLahore", raising=False)
+    monkeypatch.setattr(config, "STT_WORDS", "Sam, Shopify\nLahore", raising=False)
     monkeypatch.setattr(voice, "transcribe_fast", lambda wav: seen.append(voice._prompt_for("en")) or "Send it to Ali. Thanks for watching!")
     assert voice.transcribe_for(b"x", "dictate") == "Send it to Ali."
-    assert seen[0].startswith(voice._DICTATE_PROMPTS["en"]) and seen[0].endswith(" Muneeb, Shopify, Lahore.")
+    assert seen[0].startswith(voice._DICTATE_PROMPTS["en"]) and seen[0].endswith(" Sam, Shopify, Lahore.")
     # outside dictation the normal hint comes back, and talk keeps its words untouched
     assert voice._prompt_for("en").startswith(voice._PROMPTS["en"])
     assert voice.transcribe_for(b"x", "talk").endswith("Thanks for watching!")
