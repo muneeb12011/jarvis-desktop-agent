@@ -15,3 +15,7 @@ package.json	identity
 *.exe	exe CompanyName
 *.exe	exe LegalCopyright
 *.exe	identity in binary
+backend/tests/test_datacare.py	*
+backend/tests/test_office_sales.py	*
+backend/tests/test_outlook_crm.py	*
+backend/tests/test_sales_book.py	*
