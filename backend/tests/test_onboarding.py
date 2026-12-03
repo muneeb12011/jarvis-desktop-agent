@@ -64,8 +64,8 @@ def test_save_applies_live(monkeypatch):
     res = onboarding.save(
         {
             "gemini_key": "AIza" + "k" * 35,
-            "user_name": "Muneeb",
-            "user_title": "Muneeb",
+            "user_name": "Sam",
+            "user_title": "Sam",
             "city": "Lahore",
             "done": True,
         },
@@ -74,7 +74,7 @@ def test_save_applies_live(monkeypatch):
     assert res["ok"] and reset and onboarding.is_done()
     assert config.GEMINI_API_KEY.startswith("AIza") and config.HOME_CITY == "Lahore"
     text = config.ENV_FILE.read_text(encoding="utf-8")
-    assert "JARVIS_USER_NAME=Muneeb" in text and "GEMINI_API_KEY=AIza" in text
+    assert "JARVIS_USER_NAME=Sam" in text and "GEMINI_API_KEY=AIza" in text
     assert res["state"]["key_hint"].startswith("...")
 
 
@@ -209,12 +209,12 @@ def test_bad_key_saves_nothing(monkeypatch):
 def test_good_key_is_saved_applied_and_enabled(monkeypatch):
     _fake_get(monkeypatch, _Resp(200))
     res = onboarding.save_providers({"keys": {"anthropic": KEY}, "models": {"anthropic": "claude-haiku-5-5"}})
-    assert res["ok"] and res["order"] == ["gemini", "ollama", "anthropic"]  # a new key switches the provider on
+    assert res["ok"] and res["order"] == ["anthropic", "gemini", "ollama"]  # a new key switches it on, ahead of keyless ones
     assert config.ANTHROPIC_API_KEY == KEY and config.ANTHROPIC_MODEL == "claude-haiku-5-5"
     assert os.environ["ANTHROPIC_API_KEY"] == KEY
     text = config.ENV_FILE.read_text(encoding="utf-8")
     assert f"ANTHROPIC_API_KEY={KEY}" in text and "ANTHROPIC_MODEL=claude-haiku-5-5" in text
-    assert "LLM_PROVIDERS=gemini,ollama,anthropic" in text
+    assert "LLM_PROVIDERS=anthropic,gemini,ollama" in text
     row = next(r for r in res["providers"] if r["id"] == "anthropic")
     assert row["enabled"] and row["has_key"] and row["model"] == "claude-haiku-5-5" and KEY not in str(res)
 

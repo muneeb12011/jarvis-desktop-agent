@@ -175,7 +175,7 @@ def test_secrets_and_sensitive_content_never_reach_the_file(monkeypatch):
     ) as root:
         with tracing.span("type_text", "tool", **{f"arg_{k}": v for k, v in tracing.redact_args({
             "text": "Dear Sam, the merger closes Friday",
-            "path": r"C:\Users\Muneeb\Documents\salary.xlsx",
+            "path": r"C:\Users\Sam\Documents\salary.xlsx",
             "url": f"https://api.example.com/?key={key}",
             "count": 3,
         }).items()}) as t:
@@ -183,7 +183,7 @@ def test_secrets_and_sensitive_content_never_reach_the_file(monkeypatch):
     st = _store()
     st.flush(5)
     raw = _raw(st.path)
-    for leaked in (b"hunter2", b"bob@example.com", b"4111 1111", key.encode(), b"merger closes", b"Muneeb"):
+    for leaked in (b"hunter2", b"bob@example.com", b"4111 1111", key.encode(), b"merger closes", b"Sam"):
         assert leaked not in raw, leaked
     spans = {s["name"]: s for s in _spans(root.trace_id)}
     assert spans["type_text"]["attrs"]["arg_text"] == "[34 chars]"

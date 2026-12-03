@@ -175,6 +175,17 @@ async function setLayout(l: Layout) {
   await bridge.setLayout(l);
 }
 
+// The size the person picked (the small panel or the big screen). Zuvo shrinks to the compact strip on its own
+// while it works on the screen, but only from the small panel: if you made it big, it stays big until you change it.
+let userLayout: Layout = "panel";
+function autoLayout(l: Layout) {
+  if (userLayout === "big") {
+    void setLayout("big");
+    return;
+  }
+  void setLayout(l);
+}
+
 // The compact view while Zuvo works on your screen: which step it is on and for how long.
 const miniRun = { start: 0, steps: 0, timer: 0 };
 function miniMeta() {
@@ -199,6 +210,7 @@ function miniEnd() {
 
 bridge.onLayout((l) => {
   layout = l;
+  if (l !== "mini") userLayout = l;
   document.body.classList.toggle("layout-mini", l === "mini");
   document.body.classList.toggle("layout-panel", l === "panel");
   document.body.classList.toggle("layout-big", l === "big");
@@ -208,7 +220,10 @@ bridge.onLayout((l) => {
   wakeFrame();
 });
 
-document.getElementById("expandBtn")?.addEventListener("click", () => void setLayout(layout === "big" ? "panel" : "big"));
+document.getElementById("expandBtn")?.addEventListener("click", () => {
+  userLayout = layout === "big" ? "panel" : "big";
+  void setLayout(userLayout);
+});
 
 // ================================================================== 1. The bot (see stage.ts)
 
@@ -324,8 +339,17 @@ function applyUiStyle(style?: string) {
 // drawn while the window is hidden or minimised. Movement is eased against real time, so speed is the same at any rate.
 const frameClock = { last: 0, handle: 0, timer: 0, prev: 0 };
 
+// Low-end PCs (4 or fewer CPU threads, or 4 GB of memory or less): the HUD is always on top and never throttled,
+// so drawing at the full refresh rate costs them real CPU and GPU while they wait for an answer. There it draws
+// about 30 a second while busy and 8 a second idle, which still looks smooth for a slow, breathing orb.
+const nav = navigator as Navigator & { deviceMemory?: number };
+const lowEnd = (nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4) || (nav.deviceMemory !== undefined && nav.deviceMemory <= 4);
+if (lowEnd) document.documentElement.classList.add("low-end");
+
 function frameGap(): number {
-  if (state === "listening" || state === "speaking" || state === "thinking" || state === "executing") return 0;
+  const busyNow = state === "listening" || state === "speaking" || state === "thinking" || state === "executing";
+  if (lowEnd) return busyNow ? 33 : 125;
+  if (busyNow) return 0;
   return 16;
 }
 
@@ -666,7 +690,7 @@ function openConfirm(id: string, reason: string, timeout: number, kind?: string)
   el.confirm.classList.toggle("scope", kind === "scope");
   el.confirm.hidden = false;
   closeSettings();
-  void setLayout("panel");
+  autoLayout("panel");
   bridge.show();
   confirmAnim?.cancel();
   confirmAnim = el.confirmTimer.animate([{ transform: "scaleX(1)" }, { transform: "scaleX(0)" }],
@@ -1435,6 +1459,28 @@ let obStep = 1;
 let obTitleChoice = "sir";
 let obHasKey = false;
 let obKeyChecked = false;
+type ObBrain = { id: string; label: string; free: boolean; key_url: string };
+let obBrains: ObBrain[] = [];
+let obBrainChoice = "groq";
+
+function obRenderBrains() {
+  const pick = $<HTMLElement>("obBrain");
+  const opts = obBrains.map((b) => [b.id, b.free ? `${b.label} · free` : b.label] as [string, string]);
+  segmented(pick, opts, obBrainChoice, (v) => {
+    obBrainChoice = v;
+    obKeyChecked = false;
+    ob.keyState.textContent = "";
+    ob.keyState.className = "obState";
+    obBrainGetKeyLabel();
+    obGo(3);
+  });
+  obBrainGetKeyLabel();
+}
+
+function obBrainGetKeyLabel() {
+  const b = obBrains.find((x) => x.id === obBrainChoice);
+  $<HTMLButtonElement>("obGetKey").textContent = b ? `Get a ${b.free ? "free " : ""}${b.label} key` : "Get a key";
+}
 
 const OB_TITLE_OTHER = "\u0000other";
 
@@ -1473,9 +1519,15 @@ function openOnboarding(state: any) {
   profileWizardFill(state?.profile);
   obHasKey = Boolean(state?.has_key);
   obKeyChecked = obHasKey;
+  obBrains = Array.isArray(state?.brains) && state.brains.length ? state.brains : [
+    { id: "groq", label: "Groq", free: true, key_url: "https://console.groq.com/keys" },
+    { id: "gemini", label: "Gemini", free: true, key_url: "https://aistudio.google.com/apikey" },
+  ];
+  obBrainChoice = state?.brain && obBrains.some((b) => b.id === state.brain) ? state.brain : obBrains[0].id;
+  obRenderBrains();
   ob.key.value = "";
   ob.key.placeholder = obHasKey ? `saved (${state.key_hint}); paste a new one to replace it` : "paste it here";
-  ob.keyState.textContent = obHasKey ? "A key is already saved." : "";
+  ob.keyState.textContent = obHasKey ? `A ${state?.brain_label ?? ""} key is already saved.`.replace("A  key", "A key") : "";
   ob.keyState.className = "obState" + (obHasKey ? " good" : "");
   ob.activity.checked = el.optActivity.checked || !state?.done;
   ob.headsup.checked = el.optHeadsup.checked;
@@ -1521,7 +1573,8 @@ ob.key.addEventListener("input", () => {
   ob.keyState.className = "obState";
   obGo(3);
 });
-$<HTMLButtonElement>("obGetKey").addEventListener("click", () => bridge.openExternal("https://aistudio.google.com/apikey"));
+$<HTMLButtonElement>("obGetKey").addEventListener("click", () =>
+  bridge.openExternal(obBrains.find((b) => b.id === obBrainChoice)?.key_url ?? "https://console.groq.com/keys"));
 $<HTMLButtonElement>("rerunSetupBtn").addEventListener("click", () => {
   hudAction("setup_save", { values: { restart: true }, step: "restart" });
 });
@@ -1540,13 +1593,14 @@ ob.next.addEventListener("click", () => {
     if (key && !obKeyChecked) {
       ob.next.disabled = true;
       ob.keyState.className = "obState";
-      ob.keyState.textContent = "Checking with Google...";
-      obSave({ gemini_key: key }, "key");  // validated server-side before it's saved
+      const label = obBrains.find((b) => b.id === obBrainChoice)?.label ?? "the provider";
+      ob.keyState.textContent = `Checking the key with ${label}...`;
+      obSave({ brain_provider: obBrainChoice, brain_key: key }, "key");  // tested with a real call before it's saved
       return;
     }
     if (!obHasKey && !key) {
       ob.keyState.className = "obState bad";
-      ob.keyState.textContent = "Without a key I can't think. Paste one, or skip and add it later in Setup.";
+      ob.keyState.textContent = "Without a key I can't think. Paste one, or skip and add it later in Settings, Brain.";
       return;
     }
     obGo(4);
@@ -1575,7 +1629,7 @@ function onSetupResult(m: any) {
       ob.key.value = "";
       ob.key.placeholder = `saved (${m.state?.key_hint ?? ""})`;
       ob.keyState.className = "obState good";
-      ob.keyState.textContent = "Key works. I'm thinking with Gemini now.";
+      ob.keyState.textContent = m.message || "Key works.";
       obGo(3);
     } else {
       ob.keyState.className = "obState bad";
@@ -1785,7 +1839,7 @@ function openTextSheet() {
   document.body.classList.add("text-open");
   el.textSheet.hidden = false;
   el.textResult.hidden = true;
-  void setLayout("panel");
+  autoLayout("panel");
   bridge.show();
 }
 
@@ -1875,6 +1929,8 @@ function submitText(text: string, voice: boolean) {
 function handle(m: any) {
   proofHandle(m); // proof cards, receipts and the speed page (proof-ui.ts)
   traceHandle(m); // the Trace view and its alerts (trace-ui.ts)
+  officeHandle(m); // the speed meter and Settings > Office & sales (office-ui.ts)
+  ckHandle(m); // Settings > Check everything (checkup-ui.ts)
   switch (m.type) {
     case "hello": {
       applyName(m.name, m.wake_aliases);
@@ -1909,11 +1965,11 @@ function handle(m: any) {
     }
     case "state":
       if (m.state === "thinking") { setBusy(true); if (!speaking) setState("thinking", "Thinking"); }
-      else if (m.state === "executing") { setState("executing"); el.miniTitle.textContent = "Working on your screen"; miniBegin(); void setLayout("mini"); }
+      else if (m.state === "executing") { setState("executing"); el.miniTitle.textContent = "Working on your screen"; miniBegin(); autoLayout("mini"); }
       else if (m.state === "idle") {
         setBusy(false);
         miniEnd();
-        void setLayout("panel");
+        autoLayout("panel");
         if (!speaking && state !== "listening") setState("idle");
       }
       break;
@@ -1949,7 +2005,7 @@ function handle(m: any) {
       addMsg(m.status === "error" ? "error" : "jarvis", m.text);
       el.caption.textContent = captionOf(m.text);
       el.heard.textContent = "";
-      void setLayout("panel");
+      autoLayout("panel");
       const keepTalking = lastRequestWasVoice && followUp && sttEngine !== "none" && m.status !== "error";
       const then = keepTalking ? () => void openCommandWindow({ quiet: true, seconds: 6 }) : undefined;
       if (m.speak || speakReplies) speak(m.text, then);
@@ -2121,7 +2177,10 @@ function stopEverything() {
 
 el.stopBtn.addEventListener("click", stopEverything);
 el.miniStop.addEventListener("click", stopEverything);
-el.miniExpand.addEventListener("click", () => void setLayout("panel"));
+el.miniExpand.addEventListener("click", () => {
+  userLayout = "panel";
+  void setLayout("panel");
+});
 el.micBtn.addEventListener("click", () => (ear === "command" ? endCommandWindow() : void openCommandWindow()));
 el.hideBtn.addEventListener("click", () => bridge.hide());
 el.wakeBtn.addEventListener("click", () => void applyWake(!wakeEnabled));

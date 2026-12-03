@@ -114,7 +114,7 @@ def test_settings_the_hud_changes_are_saved():
     for f in HUD_SRC.glob("*.ts"):
         keys |= set(re.findall(r"changes: \{ ?([a-z_]+):", f.read_text(encoding="utf-8")))
     assert keys, "no settings found"
-    assert keys - (set(settings._MAP) | {"startup"}) == set()
+    assert keys - (set(settings._MAP) | {"startup", "hotpatch"}) == set()
 
 
 def test_unknown_button_gets_a_plain_message():

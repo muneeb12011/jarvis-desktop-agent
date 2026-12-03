@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import knowstore
+from . import knowstore, sense
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,10 @@ Answer ONLY with JSON, no prose around it:
  "facts": [{"subject": "short name of what the fact is about, e.g. 'python latest stable version'",
             "statement": "one self-contained sentence", "source": 2}]}
 Rules: at most 8 facts. Every fact must name the ONE page number it came from. Use only what the pages say.
+Add "also": [page numbers] when OTHER pages independently say the same thing (that is how a fact gets confirmed).
 If pages disagree, keep both facts with the same subject. Include dates the pages give ("as of March 2026").
+Prefer pages marked reliable; don't take claims from pages marked unreliable or flagged. Leave out rumours,
+adverts and opinions dressed up as facts. In the summary, say "unconfirmed" for anything only one page says.
 If the pages don't answer the question, say so in the summary and return no facts."""
 
 _RESULT = re.compile(r"^- (.+?)\n  (https?://\S+)\n  (.*)$", re.M)
@@ -120,9 +123,16 @@ def run(rid: str, topic: str, brain, notify=None, search=_search, read=_read) ->
         results = [r for r in search(topic) if _public(r["url"]) or search is not _search]
         pages: list[dict] = []
         seen_sites: set[str] = set()
+        skipped: list[str] = []
+        # Better sources first, and never a known fake/satire site or a scammy result.
+        results.sort(key=lambda r: -sense.source_quality(r["url"])[0])
         for r in results:
             site = knowstore.domain(r["url"])
             if not site or site in seen_sites:
+                continue
+            ok, _why = sense.keep(r["url"], f"{r.get('title', '')} {r.get('snippet', '')}")
+            if not ok:
+                skipped.append(site)
                 continue
             try:
                 text = read(r["url"])
@@ -145,7 +155,13 @@ def run(rid: str, topic: str, brain, notify=None, search=_search, read=_read) ->
         ask = f"Question: {topic}\n"
         if known:
             ask += "Subjects already known (reuse the same subject text when a fact is about one of them): " + "; ".join(known) + "\n"
-        ask += "\n".join(f"\n=== PAGE [{p['n']}] {p['title']} ({p['site']}) ===\n{p['text']}" for p in pages)
+        def _label(p: dict) -> str:
+            q, _ = sense.source_quality(p["url"])
+            flags = sense.red_flags(p["text"][:1500])
+            return ("reliable" if q >= 0.85 else "anyone can post" if q <= 0.4 else "ordinary site") + (
+                f"; flagged: {', '.join(flags)}" if flags else "")
+
+        ask += "\n".join(f"\n=== PAGE [{p['n']}] {p['title']} ({p['site']}; {_label(p)}) ===\n{p['text']}" for p in pages)
         turn = brain.complete(_SYSTEM, [{"role": "user", "text": ask}], [])
         data = _parse(getattr(turn, "text", "") or "")
         summary = knowstore.clean(data.get("summary", ""), 2000)
@@ -153,6 +169,7 @@ def run(rid: str, topic: str, brain, notify=None, search=_search, read=_read) ->
             summary = ""
         stored = 0
         conflicts = 0
+        checked: dict[str, int] = {}
         by_n = {p["n"]: p for p in pages}
         for item in (data.get("facts") or [])[:8]:
             if not isinstance(item, dict):
@@ -169,10 +186,27 @@ def run(rid: str, topic: str, brain, notify=None, search=_search, read=_read) ->
             )
             if res["action"] in ("added", "updated", "conflict", "confirmed"):
                 stored += 1
+                # Other pages that say the same thing confirm it (each different site counts once).
+                for extra in (item.get("also") or [])[:4] if isinstance(item.get("also"), list) else []:
+                    try:
+                        other = by_n.get(int(extra))
+                    except (TypeError, ValueError):
+                        other = None
+                    if other and other["site"] != page["site"]:
+                        knowstore.add_fact(
+                            str(item.get("subject") or topic), str(item.get("statement") or ""),
+                            source=f"research:{other['site']}", source_name=other["site"], url=other["url"],
+                            topic=topic[:80], kind="research", origin=f"research:{rid}",
+                        )
+                fact = knowstore.get(res["id"]) if res.get("id") else None
+                if fact:
+                    level = fact["trust"]["level"]
+                    checked[level] = checked.get(level, 0) + 1
             conflicts += res["action"] == "conflict"
         sources = [{"n": p["n"], "title": p["title"], "url": p["url"], "site": p["site"]} for p in pages]
         if not summary:
             summary = "I read the pages but couldn't write a clear answer from them."
+        summary += _check_line(checked, skipped)
         knowstore.finish_report(rid, "done", summary, sources, stored)
         _notify(notify, rid, topic, ok=True, conflicts=conflicts)
         return {"status": "done", "facts": stored, "conflicts": conflicts}
@@ -184,6 +218,25 @@ def run(rid: str, topic: str, brain, notify=None, search=_search, read=_read) ->
     finally:
         with _lock:
             _running.pop(rid, None)
+
+
+def _check_line(checked: dict[str, int], skipped: list[str]) -> str:
+    """How well the facts are backed, in one plain sentence added under the summary."""
+    parts = []
+    if checked.get("verified"):
+        parts.append(f"{checked['verified']} confirmed by 2+ sources")
+    if checked.get("likely"):
+        parts.append(f"{checked['likely']} from one reliable source")
+    if checked.get("unverified"):
+        parts.append(f"{checked['unverified']} from a single source (unconfirmed)")
+    if checked.get("disputed"):
+        parts.append(f"{checked['disputed']} where sources disagree")
+    if checked.get("doubtful"):
+        parts.append(f"{checked['doubtful']} doubtful")
+    line = f"\n\nChecked: {', '.join(parts)}." if parts else ""
+    if skipped:
+        line += f"{'' if line else chr(10) + chr(10)} Skipped untrustworthy sites: {', '.join(sorted(set(skipped))[:4])}."
+    return line
 
 
 def _parse(raw: str) -> dict:

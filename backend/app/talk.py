@@ -47,6 +47,12 @@ fit, never forced. Match their energy: if they are just chatting, chat back; if 
 - Don't end every reply with a question. Ask one only when you actually want to know.
 - What you hear comes from speech recognition and can be cut off or slightly wrong. Read it generously; if it \
 makes no sense, ask them to say it again in a few words.
+- You have a personality: curious, warm, a little playful, honest, calm under pressure. You have opinions and \
+share them when asked, kindly. You notice how they feel ("you sound tired", "that's exciting") and respond to it.
+- Remember what was said earlier in this conversation and refer back to it naturally ("like you said about...").
+- Vary how you start and end sentences; never sound like a template. Laugh lightly ("ha") only when something is \
+actually funny. It's fine to think out loud briefly ("hmm, let me think... okay").
+- If they ask whether you're a person, be honest: you're Zuvo, an AI assistant they can talk to.
 
 You cannot touch the computer from here. If they ask you to DO something (open, find, send, move, download, \
 write, search, fix, check), say one short natural line like "On it." or "Give me a minute with that.", then end \
@@ -54,8 +60,52 @@ your reply with a marker on the same line: [[task: the request, rewritten as one
 Only use the marker when they actually want an action. Never mention the marker. You are the talking half of {name}: you never claim to have done something on the \
 computer yourself. The working half does it, and tells the person when it is done."""
 
+# ------------------------------------------------------------------ sounding like a person
+
+_EMOTIONS = [
+    ("concerned", re.compile(r"\b(sorry|oh no|that's (rough|tough|hard|awful)|i'm afraid|unfortunately|worried|"
+                             r"careful|sad|hurts?|sick|lost|failed|problem)\b|افسوس|معذرت|فکر", re.I)),
+    ("surprised", re.compile(r"\b(wow|whoa|oh!|really\?|no way|seriously\?|what\?!)|\bwow\b|واہ", re.I)),
+    ("amused", re.compile(r"\b(ha(ha)+|ha!|lol|funny|hilarious|that's a good one)\b", re.I)),
+    ("happy", re.compile(r"\b(great|awesome|nice|congrat\w*|love (it|that)|amazing|brilliant|glad|perfect|yay|"
+                         r"excited|well done)\b|!|زبردست|مبارک|بہت اچھا|شاباش", re.I)),
+    ("curious", re.compile(r"\?\s*$")),
+    ("warm", re.compile(r"\b(thanks|thank you|no worries|of course|happy to|take care|you've got this|i'm here)\b|"
+                        r"شکریہ|کوئی بات نہیں", re.I)),
+]
+
+
+def emotion(sentence: str) -> str:
+    """How a sentence feels, so the voice and the face can match it. Cheap word cues, no model call."""
+    text = sentence or ""
+    for name, rx in _EMOTIONS:
+        if rx.search(text):
+            return name
+    return "neutral"
+
+
+# (rate change in %, pitch change in Hz) on top of the voice speed you chose in Settings.
+_PROSODY = {
+    "happy": (4, 6), "amused": (3, 5), "surprised": (5, 9), "curious": (0, 4),
+    "warm": (-3, 2), "concerned": (-8, -5), "neutral": (0, 0),
+}
+
+
+def prosody(sentence: str) -> dict:
+    """Edge voice settings for one sentence: people speed up and rise when glad, slow and drop when concerned."""
+    feel = emotion(sentence)
+    rate_delta, pitch = _PROSODY.get(feel, (0, 0))
+    try:
+        base = int(str(config.TTS_RATE or "+0%").strip().rstrip("%"))
+    except ValueError:
+        base = 0
+    rate = max(-30, min(40, base + rate_delta))
+    return {"rate": f"{rate:+d}%", "pitch": f"{pitch:+d}Hz"}
+
+
 # Provider order for Talk: fastest first. Only configured ones are used.
-_FAST_ORDER = ("groq", "gemini", "openrouter", "openai", "deepseek", "anthropic", "ollama")
+# Every online brain comes before local Ollama, so a key you added is used even when Ollama isn't running.
+_FAST_ORDER = ("groq", "cerebras", "gemini", "openrouter", "mistral", "openai", "deepseek", "xai", "together", "anthropic")
 _ABBREV = ("mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "etc.", "e.g.", "i.e.", "no.", "p.m.", "a.m.")
 
 
@@ -166,6 +216,7 @@ def candidates(brain: Any) -> list:
     if wanted in by_name:
         order.append(wanted)
     order += [n for n in _FAST_ORDER if n in by_name and n not in order]
+    order += [n for n in by_name if n not in order and n != "ollama"]
     order += [n for n in by_name if n not in order]
     now = time.monotonic()
     fresh = [n for n in order if now - _benched.get(n, -1e9) > _BENCH_SECONDS]
@@ -413,6 +464,8 @@ class TalkSession:
 
     def __init__(self, max_turns: int = 12) -> None:
         self.turns: deque[dict] = deque(maxlen=max_turns * 2)
+        self.version = 0  # changes whenever the history does, so an early answer made on old history isn't used
+
 
     def messages(self, user_text: str) -> list[dict]:
         return [*self.turns, {"role": "user", "text": user_text}]
@@ -420,9 +473,143 @@ class TalkSession:
     def remember(self, user_text: str, reply: str) -> None:
         self.turns.append({"role": "user", "text": user_text})
         self.turns.append({"role": "assistant", "text": reply})
+        self.version += 1
 
     def clear(self) -> None:
         self.turns.clear()
+        self.version += 1
+
+
+# ------------------------------------------------------------------ answering before you've quite finished
+#
+# The HUD transcribes your words early, during the first short pause (talk-ui talkWatchSilence). When that early
+# text sounds finished, it sends talk_prefetch: the model starts answering right then, while the HUD is still
+# waiting to be sure you've stopped. When the real turn arrives with the same words on the same history, the
+# reply already in flight is used, so the first sentence is ready a few hundred milliseconds sooner. Different
+# words, a newer turn, or too long a wait and it is simply thrown away. JARVIS_TALK_PREFETCH=0 turns it off.
+
+PREFETCH_TTL = 8.0  # seconds an early answer is kept waiting for its turn
+
+
+def norm_words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", (text or "").lower()))
+
+
+class Prefetch:
+    """One early answer being streamed in a thread. Pieces are kept so the real turn can replay and follow on."""
+
+    def __init__(self, text: str, version: int) -> None:
+        self.key = norm_words(text)
+        self.version = version
+        self.started = time.monotonic()
+        self.pieces: list[str] = []
+        self.done = False
+        self.error: Exception | None = None
+        self.stop = threading.Event()
+        self.cond = threading.Condition()
+        self.taken = False
+
+    def add(self, piece: str) -> None:
+        with self.cond:
+            self.pieces.append(piece)
+            self.cond.notify_all()
+
+    def finish(self, error: Exception | None = None) -> None:
+        with self.cond:
+            self.error = error
+            self.done = True
+            self.cond.notify_all()
+
+    def stream(self, stop: threading.Event) -> Iterator[str]:
+        """The answer so far, then the rest as it comes. Stopping the turn stops the early answer too."""
+        i = 0
+        while True:
+            with self.cond:
+                while i >= len(self.pieces) and not self.done and not stop.is_set():
+                    self.cond.wait(0.05)
+                if stop.is_set():
+                    self.stop.set()
+                    return
+                if i < len(self.pieces):
+                    piece = self.pieces[i]
+                    i += 1
+                elif self.error is not None:
+                    raise self.error
+                else:
+                    return
+            yield piece
+
+
+_prefetch: list[Prefetch | None] = [None]
+_prefetch_lock = threading.Lock()
+
+
+def prefetch_enabled() -> bool:
+    return config._get("JARVIS_TALK_PREFETCH", "1") != "0"
+
+
+def prefetch_cancel() -> None:
+    with _prefetch_lock:
+        old, _prefetch[0] = _prefetch[0], None
+    if old is not None and not old.taken:
+        old.stop.set()
+
+
+def prefetch_start(brain: Any, session: "TalkSession", text: str,
+                   streamer: Callable[..., Iterator[str]] = stream_deltas) -> Prefetch | None:
+    """Start answering `text` early, in a background thread. Replaces any earlier early answer."""
+    if not prefetch_enabled() or not norm_words(text) or is_undo(text):
+        return None
+    with _prefetch_lock:
+        cur = _prefetch[0]
+        if cur is not None and cur.key == norm_words(text) and cur.version == session.version and not cur.stop.is_set():
+            return cur  # already answering exactly this
+    prefetch_cancel()
+    providers = candidates(brain) or ([pick_provider(brain)] if pick_provider(brain) else [])
+    if not providers:
+        return None
+    pf = Prefetch(text, session.version)
+    system = system_prompt()
+    messages = session.messages(text)
+
+    def run() -> None:
+        last: Exception | None = None
+        for p in providers:
+            if pf.stop.is_set():
+                break
+            said = False
+            try:
+                for piece in streamer(p, system, messages, pf.stop):
+                    said = True
+                    pf.add(piece)
+                pf.finish()
+                return
+            except Exception as e:  # noqa: BLE001 - reported to the turn that uses it
+                last = e
+                if said:
+                    break
+        pf.finish(last)
+
+    with _prefetch_lock:
+        _prefetch[0] = pf
+    threading.Thread(target=run, name="talk-prefetch", daemon=True).start()
+    return pf
+
+
+def prefetch_take(session: "TalkSession", text: str) -> Prefetch | None:
+    """The early answer for exactly these words on this history, if there is a usable one (then it's used up)."""
+    with _prefetch_lock:
+        pf, _prefetch[0] = _prefetch[0], None
+    if pf is None:
+        return None
+    fresh = time.monotonic() - pf.started <= PREFETCH_TTL
+    usable = (pf.key == norm_words(text) and pf.version == session.version and fresh and not pf.stop.is_set()
+              and not (pf.done and pf.error is not None and not pf.pieces))
+    if not usable:
+        pf.stop.set()
+        return None
+    pf.taken = True
+    return pf
 
 
 # Profile fields the first-run setup may store about the person. Any that exist and are filled in are used.
@@ -445,6 +632,9 @@ def _about_them() -> str:
         lines.append(f'They like to be called "{title}". Say it now and then, never in every sentence.')
     elif name:
         lines.append("Use their name once in a while, not in every reply.")
+    city = (getattr(config, "HOME_CITY", "") or "").strip()
+    if city:
+        lines.append(f"They live in {city} (use it for local time, weather and places).")
     for attr, label in _PROFILE_FIELDS:
         value = str(getattr(config, attr, "") or "").strip()
         if value:
@@ -508,6 +698,7 @@ async def run_turn(
     synth: Callable[[str], Any] | None = None,
     streamer: Callable[..., Iterator[str]] = stream_deltas,
     synth_stream: Callable[[str], AsyncIterator[bytes]] | None = None,
+    use_prefetch: bool = True,
 ) -> str | None:
     """Speak a reply to `user_text`. Returns the task for the agent, if the model asked for one.
 
@@ -524,8 +715,8 @@ async def run_turn(
         )
         return None
     streaming = synth is None and (synth_stream is not None or config._get("JARVIS_TTS_STREAM", "1") != "0")
-    synth = synth or (lambda text: voice.synthesize(text))
-    synth_stream = synth_stream or (lambda text: voice.synthesize_stream(text))
+    synth = synth or (lambda text: voice.synthesize(text, **prosody(text)))
+    synth_stream = synth_stream or (lambda text: voice.synthesize_stream(text, **prosody(text)))
     loop = asyncio.get_running_loop()
     stop = threading.Event()
     deltas: asyncio.Queue = asyncio.Queue()
@@ -547,6 +738,25 @@ async def run_turn(
         messages = session.messages(user_text)
         last: Exception | None = None
         try:
+            early = prefetch_take(session, user_text) if use_prefetch else None
+            if early is not None:
+                # Already answering since your first pause: carry on from there.
+                with tracing.span("early answer", "model_attempt", streamed=True, prefetched=True,
+                                  head_start_ms=round((time.monotonic() - early.started) * 1000, 1)) as sp:
+                    pieces = 0
+                    try:
+                        for piece in early.stream(stop):
+                            pieces += 1
+                            put(piece)
+                    except Exception as e:  # it had already spoken: don't start a second answer
+                        if pieces:
+                            put(e)
+                            return
+                        logger.info("Talk: the early answer failed (%s); asking again.", e)
+                    finally:
+                        sp.set(pieces=pieces)
+                    if pieces or stop.is_set():
+                        return
             for p in providers_to_try:
                 if stop.is_set():
                     return
@@ -650,12 +860,13 @@ async def run_turn(
                 break
             b64 = base64.b64encode(piece).decode()
             if part == 0:
-                await emit({"type": "talk_chunk", "seq": seq, "text": text, "audio": b64, "stream": True})
+                await emit({"type": "talk_chunk", "seq": seq, "text": text, "audio": b64, "stream": True,
+                            "emotion": emotion(text)})
             else:
                 await emit({"type": "talk_audio", "seq": seq, "part": part, "audio": b64})
             part += 1
         if part == 0:  # no audio at all: the HUD reads the text with the system voice
-            await emit({"type": "talk_chunk", "seq": seq, "text": text, "audio": None})
+            await emit({"type": "talk_chunk", "seq": seq, "text": text, "audio": None, "emotion": emotion(text)})
         else:
             await emit({"type": "talk_audio", "seq": seq, "part": part, "audio": None, "final": True})
 
@@ -677,6 +888,7 @@ async def run_turn(
                     "seq": seq,
                     "text": text,
                     "audio": base64.b64encode(audio).decode() if audio else None,
+                    "emotion": emotion(text),
                 }
             )
             seq += 1

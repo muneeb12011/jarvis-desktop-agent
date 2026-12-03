@@ -10,7 +10,7 @@ on its own. Make the test files in a folder you can delete afterwards, e.g. `C:\
 
 1. Close Jarvis completely (tray icon > Quit), then run `start-jarvis.bat`.
    **Expect:** it starts as fast as before (nothing new runs at startup); `backend\logs\hud.log` has no TypeScript errors.
-2. In `D:\transfer\screen-agent\backend` run
+2. In `<Zuvo folder>\backend` run
    `venv\Scripts\python -m pytest -q tests\test_injection.py tests\test_guard.py tests\test_contract.py`
    **Expect:** `160 passed` (the cloud copy: 160 passed, 0 failed). Then the full suite `venv\Scripts\python -m pytest -q`.
    **Expect:** the cloud copy got 1216 passed, 5 skipped. Tell me any failure by name.

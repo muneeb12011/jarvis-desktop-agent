@@ -122,12 +122,12 @@ def test_unrelated_queries_return_nothing():
 
 
 def test_near_duplicates_are_not_shown_twice():
-    memories.remember("User works at Arbisoft in Lahore", source="said")
+    memories.remember("User works at Northwind in Lahore", source="said")
     conn = memories._conn()  # slip a near-copy in past the write-time check
     now = time.time()
     conn.execute(
         "INSERT INTO memories (kind, text, subject, source, created, updated) VALUES ('fact', ?, '', 'said', ?, ?)",
-        ("User works at Arbisoft, Lahore", now, now),
+        ("User works at Northwind, Lahore", now, now),
     )
     conn.commit()
     conn.close()
@@ -311,7 +311,7 @@ def test_edit_and_pin():
     [
         ("remember that my sister's birthday is 3 March", "my sister's birthday is 3 March"),
         ("Jarvis, remember: I park on level B2", "I park on level B2"),
-        ("my name is Muneeb", "my name is Muneeb"),
+        ("my name is Sam", "my name is Sam"),
         ("I live in Lahore", "I live in Lahore"),
         ("I prefer short answers", "I prefer short answers"),
         ("my wife's name is Sana", "my wife's name is Sana"),
@@ -368,8 +368,8 @@ def test_consolidate_merges_duplicates_fades_old_tasks_and_trims(monkeypatch):
     now = time.time()
     conn = memories._conn()
     rows = [
-        ("fact", "User works at Arbisoft in Lahore", now, now, 2.0),
-        ("fact", "User works at Arbisoft in Lahore.", now, now, 1.0),
+        ("fact", "User works at Northwind in Lahore", now, now, 2.0),
+        ("fact", "User works at Northwind in Lahore.", now, now, 1.0),
         ("episode", "Task “clean desktop” -> completed", now - 400 * 86400, now - 400 * 86400, 0.21),
     ]
     conn.executemany(
@@ -387,7 +387,7 @@ def test_consolidate_merges_duplicates_fades_old_tasks_and_trims(monkeypatch):
         memory.add_turn("user", f"turn {i}")
     stats = memories.consolidate()
     assert stats["merged"] == 1 and stats["faded"] == 1 and stats["deleted"] == 1 and stats["trimmed_turns"] > 0
-    assert texts() == ["User works at Arbisoft in Lahore"]
+    assert texts() == ["User works at Northwind in Lahore"]
     assert len(memory.get_recent_conversation(100)) == 5
     assert memories.get(memories.list_all()["items"][0]["id"])["strength"] == 2.5
 
@@ -477,11 +477,11 @@ def test_hud_forget_everything_needs_the_confirm_phrase(hud):
 def test_hud_auto_toggle_stops_learning_from_messages(hud):
     act(hud, "memory_auto", {"on": False})
     assert hud.broadcast[-1]["auto"] is False
-    asyncio.run(hud.main._remember_from("my name is Muneeb"))
+    asyncio.run(hud.main._remember_from("my name is Sam"))
     assert texts() == []
     act(hud, "memory_auto", {"on": True})
-    asyncio.run(hud.main._remember_from("my name is Muneeb"))
-    assert texts() == ["my name is Muneeb"]
+    asyncio.run(hud.main._remember_from("my name is Sam"))
+    assert texts() == ["my name is Sam"]
 
 
 def test_messages_about_you_are_extracted_in_the_background_and_throttled(hud):

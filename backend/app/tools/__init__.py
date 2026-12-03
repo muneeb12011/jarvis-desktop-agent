@@ -44,6 +44,7 @@ class Tool:
     confirm: ConfirmRule | None = None  # returns a reason when approval is needed
     mutates: bool = False  # changes something (strict mode asks)
     source: str = "builtin"  # builtin | plugin:<file> | mcp:<server> | http:<name>
+    parallel_safe: bool = False  # writes only its own new output file: several can run at once (SPEED-ENGINE.md)
 
     def spec(self) -> ToolSpec:
         return ToolSpec(self.name, self.description, self.parameters)
@@ -100,12 +101,14 @@ def tool(
     ui_thread: bool = False,
     confirm: ConfirmRule | None = None,
     mutates: bool = False,
+    parallel_safe: bool = False,
 ):
     def decorator(func: Callable[..., ToolResult | str]):
         params: dict[str, Any] = {"type": "object", "properties": properties or {}}
         if required:
             params["required"] = required
-        REGISTRY[name] = Tool(name, description, params, func, category, ui_thread, confirm, mutates, _current_source)
+        REGISTRY[name] = Tool(name, description, params, func, category, ui_thread, confirm, mutates, _current_source,
+                              parallel_safe)
         return func
 
     return decorator
@@ -138,10 +141,18 @@ def load_all() -> dict[str, Tool]:
         learning_tools,
         outreach_tools,
         meeting_tools,
+        office_tools,
+        outlook_tools,
         people_tools,
         peoplelist_tools,
         profile_tools,
         proof_tools,
+        sales_tools,
+        smallbiz_tools,
+        autopilot_tools,
+        diary_tools,
+        away_tools,
+        reverse_tools,
         screen,
         screenmem_tools,
         security_tools,

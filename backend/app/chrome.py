@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import time
+import sys
 import webbrowser
 from pathlib import Path
 
@@ -38,8 +39,25 @@ WINDOWS = None  # callable returning WindowInfo-like objects, topmost first; Non
 
 
 def chrome_exe() -> str | None:
-    """chrome.exe from App Paths (what 'Start-Process chrome' uses), then the usual install folders."""
+    """chrome.exe from App Paths (what 'Start-Process chrome' uses), then the usual install folders.
+    macOS: the Google Chrome app. Linux: google-chrome, then Chromium (Chrome's open-source build). JARVIS_CHROME_PATH
+    overrides all of it."""
+    override = os.environ.get("JARVIS_CHROME_PATH", "").strip().strip('"')
+    if override and Path(override).exists():
+        return override
+    if sys.platform == "darwin":
+        for base in ("/Applications", str(Path.home() / "Applications")):
+            p = Path(base) / "Google Chrome.app/Contents/MacOS/Google Chrome"
+            if p.exists():
+                return str(p)
+        return None
     if not IS_WINDOWS:
+        import shutil
+
+        for name in ("google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser"):
+            found = shutil.which(name)
+            if found:
+                return found
         return None
     try:
         import winreg
@@ -66,7 +84,7 @@ def profile_dir() -> str:
     """The Chrome profile folder to use ('' = whichever profile Chrome used last).
 
     JARVIS_CHROME_PROFILE (or the saved preference) may be the folder ("Profile 1") or the name Chrome shows
-    on the profile button ("Muneeb"); a name is looked up in Chrome's Local State file."""
+    on the profile button ("Sam"); a name is looked up in Chrome's Local State file."""
     want = (os.environ.get("JARVIS_CHROME_PROFILE") or standing_prefs.get("chrome_profile") or "").strip()
     if not want:
         return ""

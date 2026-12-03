@@ -42,6 +42,10 @@ _MAP = {
     "bench_nightly": "BENCH_NIGHTLY",
     "trace_mode": "TRACE_MODE",
     "background_mode": "BACKGROUND_MODE",
+    "speed_router": "SPEED_ROUTER",
+    "fast_model": "FAST_MODEL",
+    "strong_model": "STRONG_MODEL",
+    "text_first": "TEXT_FIRST",
 }
 
 
@@ -79,6 +83,10 @@ def current() -> dict:
         "bench_nightly": getattr(config, "BENCH_NIGHTLY", "off"),
         "trace_mode": getattr(config, "TRACE_MODE", "on"),
         "background_mode": getattr(config, "BACKGROUND_MODE", "off"),
+        "speed_router": getattr(config, "SPEED_ROUTER", "on"),
+        "fast_model": getattr(config, "FAST_MODEL", ""),
+        "strong_model": getattr(config, "STRONG_MODEL", ""),
+        "text_first": getattr(config, "TEXT_FIRST", "on"),
         "startup": startup_enabled(),
         "hotpatch": _hotpatch().auto(),
         "hotpatch_info": _hotpatch().summary(),
@@ -105,8 +113,12 @@ def update(changes: dict) -> dict:
             continue
         if key == "confirm_level" and value not in CONFIRM_LEVELS:
             continue
-        if key in ("trace_mode", "background_mode") and value not in ("on", "off"):
+        if key in ("trace_mode", "background_mode", "speed_router", "text_first") and value not in ("on", "off"):
             continue
+        if key in ("fast_model", "strong_model"):
+            value = value[:120]
+            if value and not __import__("re").fullmatch(r"[A-Za-z0-9_.:/@\-]+", value):
+                continue
         if key == "proof_mode" and value not in ("off", "auto", "always"):
             continue
         if key == "bench_nightly" and value != "off" and not __import__("re").fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
@@ -128,12 +140,36 @@ def _startup_file() -> Path | None:
     appdata = os.environ.get("APPDATA")
     if not appdata:
         return None
-    return Path(appdata) / "Microsoft/Windows/Start Menu/Programs/Startup/Jarvis.vbs"
+    return Path(appdata) / "Microsoft/Windows/Start Menu/Programs/Startup/Zuvo.vbs"
+
+
+def _legacy_startup_file() -> Path | None:
+    f = _startup_file()
+    return f.with_name("Jarvis.vbs") if f else None
 
 
 def startup_enabled() -> bool:
-    f = _startup_file()
-    return bool(f and f.exists())
+    f, old = _startup_file(), _legacy_startup_file()
+    return bool((f and f.exists()) or (old and old.exists()))
+
+
+def refresh_startup() -> None:
+    """Called once at start. Up to 4.0.0-beta.1 the program was Jarvis.exe and the startup entry Jarvis.vbs; an
+    update renames the program to Zuvo.exe, which left "Start with Windows" pointing at a file that is gone.
+    If start-up is on, write the entry again for the program that is running now, under the Zuvo name."""
+    try:
+        old = _legacy_startup_file()
+        f = _startup_file()
+        if not f or not startup_enabled():
+            return
+        app_exe = os.environ.get("JARVIS_APP_EXE", "")
+        current = f.read_text(encoding="utf-8") if f.exists() else ""
+        if old and old.exists() or (app_exe and app_exe not in current):
+            set_startup(True)
+            if old and old.exists():
+                old.unlink()
+    except Exception:
+        logger.warning("Couldn't refresh the Start with Windows entry", exc_info=True)
 
 
 def set_startup(enabled: bool) -> bool:
@@ -156,7 +192,9 @@ def set_startup(enabled: bool) -> bool:
             f'sh.Run """{bat}"" silent", 0, False\r\n',
             encoding="utf-8",
         )
-    elif f.exists():
-        f.unlink()
+    else:
+        for path in (f, _legacy_startup_file()):
+            if path and path.exists():
+                path.unlink()
     logger.info("Start with Windows: %s", enabled)
     return startup_enabled()

@@ -23,6 +23,9 @@ interface StagePose {
   lookX: number; // -1..1
   lookY: number;
   lid: number; // 0 open .. 1 closed (blink)
+  surprise?: number; // 0..1, brows up and eyes wider ("oh!")
+  nod?: number; // 0..1, a listening nod in progress (a quiet "mm-hm" when you pause)
+  emph?: number; // 0..1, a beat of emphasis while talking (head and hand move a little more)
 }
 
 const stageInk = "#14181d";
@@ -225,7 +228,8 @@ function stageFace(g: CanvasRenderingContext2D, p: StagePose, t: number) {
   for (const side of [-1, 1]) {
     const ex = side * 46;
     const ey = -14;
-    const open = Math.max(0.04, (p.mood === "thinking" ? 0.8 : 1) * (1 - p.lid) * (1 - smile * 0.12));
+    const surprise = p.surprise ?? 0;
+    const open = Math.max(0.04, (p.mood === "thinking" ? 0.8 : 1) * (1 - p.lid) * (1 - smile * 0.12) * (1 + surprise * 0.22));
     g.save();
     g.beginPath();
     g.moveTo(ex - 24, ey);
@@ -278,7 +282,7 @@ function stageFace(g: CanvasRenderingContext2D, p: StagePose, t: number) {
     // brow: lifted when listening, one raised when thinking, drawn together and up when concerned
     g.strokeStyle = stageInk;
     g.lineWidth = 7.5;
-    const lift = (p.mood === "listening" ? -6 : p.mood === "thinking" ? -3 : 0) + (smile > 0.5 ? -2 : 0);
+    const lift = (p.mood === "listening" ? -6 : p.mood === "thinking" ? -3 : 0) + (smile > 0.5 ? -2 : 0) - surprise * 10;
     const by = ey - 33 + lift + (p.mood === "thinking" && side === 1 ? -6 : 0);
     const inner = by + 3 - concern * 9; // the end by the nose
     const outer = by + 2 + concern * 4;
@@ -349,12 +353,16 @@ function stageFace(g: CanvasRenderingContext2D, p: StagePose, t: number) {
 }
 
 /** The whole person, standing. The canvas is 400 x 560; the floor is at y = 520. */
-function stageDrawPerson(canvas: HTMLCanvasElement, t: number, p: StagePose) {
+function stageDrawPerson(canvas: HTMLCanvasElement, t: number, p: StagePose, view?: { scale: number; ox: number; oy: number }) {
   const g = canvas.getContext("2d");
   if (!g) return;
-  const W = canvas.width;
-  const H = canvas.height;
-  g.clearRect(0, 0, W, H);
+  // With a view the figure is drawn in its own 400 x 560 space, scaled and centred in a canvas of any size
+  // (Talk sizes its canvas to the window at the screen's real pixel density).
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, canvas.width, canvas.height);
+  if (view) g.setTransform(view.scale, 0, 0, view.scale, view.ox, view.oy);
+  const W = view ? 400 : canvas.width;
+  const H = view ? 560 : canvas.height;
   const calm = reduceMotion ? 0 : 1;
   const voice = p.mood === "speaking" ? Math.min(1, p.mouth + 0.25) : 0;
 
@@ -503,14 +511,20 @@ function stageDrawPerson(canvas: HTMLCanvasElement, t: number, p: StagePose) {
   g.fillStyle = chin;
   g.fillRect(shX - 15, shY - 46, 30, 28);
   const listenNod = p.mood === "listening" ? Math.pow(Math.max(0, Math.sin(t * 1.7)), 10) * 3.5 * calm : 0; // a small nod now and then
-  const nod = (p.mood === "speaking" ? Math.sin(t * 5.1) * 2 * (0.3 + p.mouth) : 0) + listenNod;
-  const tilt = (p.mood === "thinking" ? -0.07 : p.mood === "listening" ? 0.05 : 0) + sway;
+  // A real nod when you pause (p.nod runs 0 -> 1 once): down, back up, a smaller second dip.
+  const nodK = p.nod ?? 0;
+  const ackNod = nodK > 0 && nodK < 1 ? Math.sin(nodK * Math.PI * 2) * (1 - nodK * 0.5) * 9 * Math.max(0.4, calm) : 0;
+  const nod = (p.mood === "speaking" ? Math.sin(t * 5.1) * 2 * (0.3 + p.mouth) + (p.emph ?? 0) * 4 : 0)
+    + (nodK > 0 ? Math.abs(ackNod) : listenNod);
+  const tilt = (p.mood === "thinking" ? -0.07 : p.mood === "listening" ? 0.05 : 0) + sway
+    + (p.concern ?? 0) * 0.04 - (p.surprise ?? 0) * 0.03;
   g.save();
   g.translate(shX + lean * 0.4, shY - 78 + nod);
   g.rotate(tilt);
   g.scale(0.34, 0.34);
   stageFace(g, p, t);
   g.restore();
+  g.setTransform(1, 0, 0, 1, 0, 0);
 }
 
 // ------------------------------------------------------------------ the bot

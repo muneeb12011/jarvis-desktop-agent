@@ -20,6 +20,7 @@ Conversation history is stored in a provider-neutral format:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
@@ -115,13 +116,40 @@ def _new_id() -> str:
     return "call_" + uuid.uuid4().hex[:12]
 
 
-def _usage(tokens_in: Any, tokens_out: Any) -> dict:
-    """Token counts as {"in", "out"}; a count the provider didn't send stays out (never guessed)."""
+def _usage(tokens_in: Any, tokens_out: Any, cached: Any = None) -> dict:
+    """Token counts as {"in", "out", "cached"}; a count the provider didn't send stays out (never guessed).
+    "cached" is the part of "in" the provider read from its prompt cache (cheaper and faster)."""
     out = {}
-    for k, v in (("in", tokens_in), ("out", tokens_out)):
-        if isinstance(v, int | float) and v >= 0:
+    for k, v in (("in", tokens_in), ("out", tokens_out), ("cached", cached)):
+        if isinstance(v, int | float) and not isinstance(v, bool) and v >= 0:
             out[k] = int(v)
     return out
+
+
+# ------------------------------------------------------------ model tiers (router.py)
+# The speed engine (router.py) asks for a cheaper or a stronger model for one call by setting this before
+# brain.complete runs: {"tier": "fast"|"strong", "provider": preferred provider or "", "models": {provider: model}}.
+# Each provider uses its picked model for that one call only; its own configured model never changes.
+MODEL_PICK: contextvars.ContextVar[dict | None] = contextvars.ContextVar("zuvo_model_pick", default=None)
+_BAD_PICKS: set[tuple[str, str]] = set()  # (provider, model) a key can't use: never picked again this session
+
+
+def picked_model(provider: str, default: str = "") -> str:
+    """The model the router picked for this provider for the current call, or `default`."""
+    pick = MODEL_PICK.get()
+    if not pick:
+        return default
+    model = str((pick.get("models") or {}).get(provider) or "")
+    if not model or (provider, model) in _BAD_PICKS:
+        return default
+    return model
+
+
+def pick_failed(provider: str, model: str) -> None:
+    """A picked model doesn't work with this key (retired, no access): fall back to the configured one from now on."""
+    if model:
+        _BAD_PICKS.add((provider, model))
+        logger.info("speed engine: %s can't use %s, using its own model instead", provider, model)
 
 
 def _post(url: str, payload: dict, headers: dict | None = None, timeout: int | None = None) -> requests.Response:
@@ -387,6 +415,9 @@ class GeminiProvider:
         headers = {"x-goog-api-key": config.GEMINI_API_KEY}
         last_error = "no Gemini model available"
         usable = self._usable()
+        want = picked_model(self.name)
+        if want and want not in self._dead and self._benched.get(want, 0) <= time.time():
+            usable = [want] + [m for m in usable if m != want]
         for idx, model in enumerate(usable):
             last_resort = idx == len(usable) - 1
             timeout = (
@@ -437,14 +468,20 @@ class GeminiProvider:
                 continue
             if resp.status_code == 404:
                 self._dead.add(model)
+                if model == want:
+                    pick_failed(self.name, model)
                 last_error = f"{model} not found"
                 continue
             if resp.status_code in (401, 403):
                 raise ProviderUnavailable(f"Gemini rejected the API key: {resp.text[:200]}", cooldown=3600)
             if not resp.ok:
+                if model == want and len(usable) > 1 and resp.status_code == 400:
+                    pick_failed(self.name, model)  # the cheap model refused this request: the usual one answers
+                    continue
                 raise ProviderError(f"Gemini error {resp.status_code}: {resp.text[:400]}")
-            self.model = model
-            self._remember_good(model)
+            if model != want:  # a one-off cheaper/stronger pick never becomes the model Zuvo starts with
+                self.model = model
+                self._remember_good(model)
             return self._parse(resp.json(), model)
         soonest = min((t for m, t in self._benched.items() if m not in self._dead), default=time.time() + 600)
         raise ProviderUnavailable(last_error, cooldown=max(30, soonest - time.time()))
@@ -476,11 +513,83 @@ class GeminiProvider:
             raw=content,
             provider=self.name,
             model=model,
-            usage=_usage(meta.get("promptTokenCount"), (meta.get("candidatesTokenCount") or 0) + (meta.get("thoughtsTokenCount") or 0) if meta else None),
+            usage=_usage(meta.get("promptTokenCount"), (meta.get("candidatesTokenCount") or 0) + (meta.get("thoughtsTokenCount") or 0) if meta else None,
+                         meta.get("cachedContentTokenCount")),
         )
 
 
 # ============================================================ OpenAI-compatible
+
+
+# ------------------------------------------------------------ fitting a free plan's size limit
+# Groq's free plan caps how many tokens one request may use (per model, e.g. 6,000-12,000 tokens a minute). Zuvo's
+# normal request (instructions + ~50 tools) is about 10,000 tokens, so a key that passed its tiny Settings test
+# then failed on every real message ("too big for the plan"), and with no other brain Zuvo said it had no AI.
+# Now the limit in the provider's answer is remembered and the request is shrunk to fit it: short tool
+# descriptions, long tool results cut, the instructions trimmed, and (only if still needed) the least likely tools
+# left out. A request that already fits is never changed.
+_TOO_BIG = re.compile(r"request too large|tokens per minute|\bTPM\b|reduce your message size|context_length_exceeded"
+                      r"|maximum context length|too many tokens", re.I)
+_LIMIT = re.compile(r"Limit\s*:?\s*(\d{3,7})\D{1,40}?Requested\s*:?\s*(\d{3,7})", re.I)
+_SIZE_LIMITS: dict[tuple[str, str], int] = {}  # (provider, model) -> tokens one request may use
+
+
+def _tokens(obj: Any) -> int:
+    """A cautious token estimate (about 3.3 characters a token for English, JSON and code)."""
+    return int(len(json.dumps(obj, ensure_ascii=False)) / 3.3) + 1
+
+
+def _first_sentence(text: str, cap: int = 140) -> str:
+    text = " ".join(str(text or "").split())
+    m = re.match(r"(.{20,}?[.!?])(\s|$)", text)
+    out = m.group(1) if m else text
+    return out if len(out) <= cap else out[: cap - 1].rstrip() + "…"
+
+
+def _lean_schema(schema: Any) -> Any:
+    """A tool's parameters without the long per-field descriptions (names, types and required stay)."""
+    if isinstance(schema, dict):
+        return {k: _lean_schema(v) for k, v in schema.items() if k not in ("description", "examples", "title")}
+    if isinstance(schema, list):
+        return [_lean_schema(v) for v in schema]
+    return schema
+
+
+def fit_payload(payload: dict, limit: int) -> dict:
+    """A copy of an OpenAI-style request made small enough for `limit` tokens (input + room for the answer)."""
+    out = json.loads(json.dumps(payload))
+    answer = max(512, min(2048, limit // 5))
+    out["max_tokens"] = answer
+    budget = int(limit * 0.92) - answer
+
+    def size() -> int:
+        return _tokens({k: out[k] for k in ("messages", "tools") if k in out})
+
+    if size() <= budget:
+        return out
+    for t in out.get("tools") or []:  # 1. short tool descriptions, lean parameters
+        fn = t.get("function", {})
+        fn["description"] = _first_sentence(fn.get("description", ""))
+        fn["parameters"] = _lean_schema(fn.get("parameters") or {"type": "object", "properties": {}})
+    if size() <= budget:
+        return out
+    msgs = out.get("messages") or []
+    for m in msgs[1:-2]:  # 2. long tool results and old turns cut (the last two messages stay whole)
+        if isinstance(m.get("content"), str) and len(m["content"]) > 1200:
+            m["content"] = m["content"][:1200] + " …(cut to fit the plan's size limit)"
+    if size() <= budget:
+        return out
+    if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):  # 3. instructions
+        sysmsg = msgs[0]["content"]
+        rest = size() - _tokens(sysmsg)
+        room = max(2500, int((budget - rest) * 3.3))
+        if len(sysmsg) > room:
+            head = int(room * 0.75)
+            msgs[0]["content"] = sysmsg[:head] + "\n…\n" + sysmsg[-(room - head):]
+    tools = out.get("tools") or []
+    while tools and size() > budget and len(tools) > 8:  # 4. the last tools in the list go last
+        tools.pop()
+    return out
 
 
 class OpenAIProvider:
@@ -543,7 +652,8 @@ class OpenAIProvider:
     def complete(self, system: str, messages: list[dict], tools: list[ToolSpec]) -> AssistantTurn:
         if not self.configured:
             raise ProviderUnavailable(f"{self.label}: no API key set", cooldown=3600)
-        payload: dict[str, Any] = {"model": self.model, "messages": self._messages(system, messages)}
+        want = picked_model(self.name)
+        payload: dict[str, Any] = {"model": want or self.model, "messages": self._messages(system, messages)}
         if tools:
             payload["tools"] = [
                 {
@@ -553,7 +663,31 @@ class OpenAIProvider:
                 for t in tools
             ]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        known = _SIZE_LIMITS.get((self.name, payload["model"]))
+        if known:
+            payload = fit_payload(payload, known)
         resp = _post(f"{self.base}/chat/completions", payload, headers)
+        if resp.status_code in (413, 429, 400) and _TOO_BIG.search(resp.text or ""):
+            m = _LIMIT.search(resp.text or "")
+            limit = int(m.group(1)) if m else int(_tokens(payload) * 0.7)
+            asked = int(m.group(2)) if m else 0
+            if not m or asked > limit:  # the request itself is too big (not just a busy minute)
+                _SIZE_LIMITS[(self.name, payload["model"])] = limit
+                small = fit_payload(payload, limit)
+                logger.info("%s %s allows %d tokens a request; shrank the request from ~%d to ~%d tokens",
+                            self.label, payload["model"], limit, _tokens(payload), _tokens(small))
+                payload = small
+                resp = _post(f"{self.base}/chat/completions", payload, headers)
+                if resp.status_code in (413, 400) and _TOO_BIG.search(resp.text or ""):
+                    raise ProviderUnavailable(
+                        f"{self.label}: request too big for the plan ({payload['model']} allows {limit} tokens a "
+                        f"request). Pick a model with a bigger limit in Settings > Brain, or add another AI key.",
+                        cooldown=300,
+                    )
+        if want and want != self.model and resp.status_code in (400, 403, 404):
+            pick_failed(self.name, want)  # the picked model isn't available: the configured one answers
+            payload["model"] = self.model
+            resp = _post(f"{self.base}/chat/completions", payload, headers)
         if resp.status_code in (400, 404) and _MODEL_GONE.search(resp.text or ""):
             healed = _heal_model(self.name, self.label, self.model, self.api_key, self.base, f"{self._prefix}_MODEL")
             if not healed:
@@ -573,7 +707,7 @@ class OpenAIProvider:
             raise ProviderUnavailable(f"{self.label} rejected the API key: {resp.text[:200]}", cooldown=3600)
         if resp.status_code == 413:
             # Groq's free tier caps tokens per request; a long task with screenshots can go over it.
-            raise ProviderUnavailable(f"{self.label}: this request is too big for the plan's limit", cooldown=60)
+            raise ProviderUnavailable(f"{self.label}: request too big for the plan's limit", cooldown=60)
         if resp.status_code == 400 and "tool_use_failed" in (resp.text or ""):
             raise ProviderUnavailable(f"{self.label} wrote a broken tool call", cooldown=5)
         if not resp.ok:
@@ -595,7 +729,8 @@ class OpenAIProvider:
             raw=msg,
             provider=self.name,
             model=data.get("model") or self.model,
-            usage=_usage(use.get("prompt_tokens"), use.get("completion_tokens")),
+            usage=_usage(use.get("prompt_tokens"), use.get("completion_tokens"),
+                         (use.get("prompt_tokens_details") or {}).get("cached_tokens") if isinstance(use.get("prompt_tokens_details"), dict) else use.get("prompt_cache_hit_tokens")),
         )
 
 
@@ -774,8 +909,9 @@ class AnthropicProvider:
     def complete(self, system: str, messages: list[dict], tools: list[ToolSpec]) -> AssistantTurn:
         if not self.configured:
             raise ProviderUnavailable("ANTHROPIC_API_KEY not set", cooldown=3600)
+        want = picked_model(self.name)
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": want or self.model,
             "max_tokens": config.ANTHROPIC_MAX_TOKENS,
             "system": _anthropic_system(system),
             "messages": _cache_last_message(self._messages(messages)),
@@ -794,6 +930,10 @@ class AnthropicProvider:
             "content-type": "application/json",
         }
         resp = _post(f"{_ANTHROPIC_API}/messages", payload, headers)
+        if want and want != self.model and (resp.status_code in (403, 404) or (resp.status_code == 400 and _MODEL_GONE.search(resp.text or ""))):
+            pick_failed(self.name, want)  # never "heal" the saved model because a one-off pick was missing
+            payload["model"] = self.model
+            resp = _post(f"{_ANTHROPIC_API}/messages", payload, headers)
         if resp.status_code == 404 or (resp.status_code == 400 and _MODEL_GONE.search(resp.text or "")):
             healed = _heal_model(self.name, self.label, self.model, config.ANTHROPIC_API_KEY, "", "ANTHROPIC_MODEL")
             if not healed:
@@ -850,6 +990,7 @@ class AnthropicProvider:
                 (use.get("input_tokens") or 0) + (use.get("cache_read_input_tokens") or 0) + (use.get("cache_creation_input_tokens") or 0)
                 if use else None,
                 use.get("output_tokens"),
+                use.get("cache_read_input_tokens") if use else None,
             ),
         )
 
@@ -1023,9 +1164,42 @@ def _build(names: list[str]) -> list:
     return built
 
 
+def with_saved_keys(names: list[str]) -> list[str]:
+    """The failover order, plus every other brain that has a saved key, as a backup.
+
+    A fresh install lists "gemini,ollama". Someone who pastes only a Groq key (and never ticks Groq on) was told to
+    start Ollama forever, and someone whose Gemini free quota ran out got "no AI provider is available" while a
+    working key sat unused. Now:
+      - if no listed online brain has a key, every brain that has one goes first;
+      - otherwise the listed ones keep their order and the other keyed brains follow as backups.
+    Ollama (always "configured", often not running) stays last either way. Removing a key takes a brain out.
+    """
+    built = _build(names)
+    listed = {p.name for p in built}
+    extra = []
+    for n, cls in _REGISTRY.items():
+        if n in listed or n == "ollama" or n in set(getattr(config, "LLM_OFF", []) or []):
+            continue  # a brain switched off in Settings stays off, key or not
+        try:
+            if cls().configured:
+                extra.append(n)
+        except Exception:  # noqa: BLE001 - a broken provider must not stop the others
+            continue
+    online = [p.name for p in built if p.name != "ollama"]
+    local = [p.name for p in built if p.name == "ollama"]
+    if not any(p.configured and p.name != "ollama" for p in built):
+        if extra:
+            logger.info("No listed brain has a key; using the saved key(s) for %s first", ", ".join(extra))
+        return extra + online + local
+    if extra:
+        logger.info("Saved key(s) for %s kept as backup brains", ", ".join(extra))
+    return online + extra + local
+
+
 class Brain:
     def __init__(self, order: list[str] | None = None) -> None:
-        names = order or config.LLM_PROVIDERS
+        self._follows_settings = not order
+        names = order or with_saved_keys(config.LLM_PROVIDERS)
         self.providers = _build(names)
         if not self.providers:
             self.providers = [OllamaProvider()]
@@ -1035,6 +1209,8 @@ class Brain:
     def reset(self) -> None:
         """Rebuild providers after keys change (the setup wizard), forgetting old failures."""
         names = [p.name for p in self.providers]
+        if self._follows_settings:
+            names = with_saved_keys(names)
         self.providers = _build(names) or self.providers
         self._benched_until.clear()
 
@@ -1049,6 +1225,11 @@ class Brain:
 
     def complete(self, system: str, messages: list[dict], tools: list[ToolSpec]) -> AssistantTurn:
         candidates = self.available() or [p for p in self.providers if p.configured] or self.providers
+        pick = MODEL_PICK.get()
+        prefer = str((pick or {}).get("provider") or "")
+        if prefer and len(candidates) > 1 and any(p.name == prefer for p in candidates):
+            # The speed engine wants a different brain for this one step (a strong model for a hard step).
+            candidates = [p for p in candidates if p.name == prefer] + [p for p in candidates if p.name != prefer]
         errors: list[str] = []
         blocked = False
         for n, provider in enumerate(candidates):

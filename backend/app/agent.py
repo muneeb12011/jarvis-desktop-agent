@@ -46,22 +46,27 @@ from . import (
     latency,
     memories,
     memory,
+    meter,
     msgcheck,
     outbox,
     outreach,
     perf,
     policy,
     policy_engine,
+    procedures,
     prompts,
     provenance,
     proofwork,
     replay,
     recipients,
     reply_clean,
+    router,
     sandbox,
+    screentext,
     screen_lease,
     skills,
     standing_prefs,
+    taskstate,
     tools,
     toolsets,
     tracing,
@@ -183,6 +188,11 @@ class Agent:
         self._cap = capabilities.derive("", automated=False)  # replaced per request in _run_request_inner
         # Who this agent is when it waits for or holds the screen (see screen_lease.py). The person's own
         # conversation goes ahead of helpers in the line for the screen.
+        self._meter = meter.RunMeter()  # replaced per request (SPEED-ENGINE.md)
+        self._policy = router.StepPolicy("")
+        self._looks = 0
+        self._plan_future = None
+        self._plan_done = False
         self.owner = uuid.uuid4().hex[:10]
         self.screen_label = "your request" if persist else "a background job"
         self.screen_priority = persist
@@ -299,6 +309,9 @@ class Agent:
         if standing_prefs.chrome_only():
             # "Use my Chrome only": the separate automation browser isn't even offered (CHROME-ONLY.md).
             tools = {n: t for n, t in tools.items() if not chrome.is_playwright_tool(n, t)}
+        from . import platforms
+
+        tools = platforms.usable(tools)  # nothing this computer can't do (Windows-only parts, no screen)
         return toolsets.select(tools, self.enabled_groups, self.allow_gui)
 
     # ------------------------------------------------------------ run
@@ -380,8 +393,20 @@ class Agent:
         if root_span is not None:
             root_span.set(capability=self._cap.cap.scope, cap_read_only=self._cap.cap.read_only)
         self._started_at = time.time()
+        # Speed engine (SPEED-ENGINE.md): which model answers each step, the live meter, text instead of pictures.
+        self._meter = meter.RunMeter(text)
+        self._policy = router.StepPolicy(text, pictures=bool([p for p in (images or []) if p]))
+        self._looks = 0
+        self._plan_future = None
+        self._plan_done = False
+        # Task state (taskstate.py): the plan with step status, progress, stuck detection and the step budget.
+        self._task = taskstate.TaskState(text, base_limit=config.MAX_AGENT_STEPS)
+        self._cur_step = 0
+        self._actions_log: list[tuple[str, dict, bool, str]] = []
+        self._proc: dict | None = None
         # Phase 4 (REPLAY.md): the request and everything that follows go to the replay event log.
         self._decisions = []
+        self._declined_now = False
         self.brain = replay.recording(self.brain, lambda: getattr(self, "trace_id", None))
         replay.add(getattr(self, "trace_id", None), "request", {
             "text": text, "files": list(files or []), "window": window, "voice": voice, "automated": self._automated,
@@ -428,7 +453,13 @@ class Agent:
         # the system prompt then reads the cached block on every step of the run.
         block = await asyncio.get_running_loop().run_in_executor(self._io_pool, memories.prompt_block, text)
         await self._note_recalled("saved memories", block)
+        if not self._automated:
+            try:  # how a similar task went before (procedures.py): the route that worked and what to avoid
+                self._proc = await asyncio.get_running_loop().run_in_executor(self._io_pool, procedures.find, text)
+            except Exception:
+                logger.debug("procedure lookup failed", exc_info=True)
         run_id = db.start_run(text)
+        self._run_id_now = run_id
         skills.trace_begin(run_id, text)  # what this run does becomes 'the last task' you can save as a skill
         await self.emit({"type": "state", "state": "thinking"})
 
@@ -443,6 +474,8 @@ class Agent:
                 routed = await self._run_compiled(text, run_id)
             if routed is not None:
                 final, answered_in_history = routed, False
+                if self._meter.model_calls == 0:
+                    self._meter.note("no_llm", max(1, len((self._compiled or {}).get("steps") or [])))
             else:
                 final, answered_in_history = await self._loop(run_id, voice, text)
                 if (contracts.unproven_sends(self._contracts) and verify._CLAIMS_SENT.search(final or "")
@@ -498,6 +531,7 @@ class Agent:
                 }
             )
             tracing.reply_sent(tracing.current_trace_id())
+        await self._meter_done()
         self.last_status = status
         self.trace.finish(status)
         perf.record(self.trace)
@@ -511,9 +545,101 @@ class Agent:
             asyncio.get_running_loop().run_in_executor(
                 self._io_pool, _remember_episode, text, status, final, [n for n, _ in self.run_actions]
             )
+        if (self.persist or getattr(self, "learn", False)) and not automated and self._actions_log:
+            finished = (status == "completed" and answered_in_history and not getattr(self, "_false_done", False)
+                        and not self._task.stuck_reason)
+            try:
+                rec = await asyncio.get_running_loop().run_in_executor(
+                    self._io_pool, procedures.record, text, list(self._actions_log), finished, self._task.step,
+                    (self._proc or {}).get("id", ""))
+                if self.persist and procedures.skill_offer(rec):
+                    procedures.mark_offered(rec["id"])
+                    await self.emit({"type": "notice", "level": "info", "text": (
+                        "I've done this the same way three times now. Say 'save that as a skill' and next time it "
+                        "runs in seconds.")})
+            except Exception:
+                logger.debug("procedure record failed", exc_info=True)
         self._finish_learning(status)
         self._compact_history()
         await self.emit({"type": "state", "state": "idle"})
+
+    async def _meter_done(self) -> None:
+        """The request's final meter, with today's totals (SPEED-ENGINE.md)."""
+        m = getattr(self, "_meter", None)
+        if m is None:
+            return
+        try:
+            today = await asyncio.get_running_loop().run_in_executor(self._io_pool, meter.record, m)
+        except Exception:
+            logger.debug("meter record failed", exc_info=True)
+            today = {}
+        try:
+            await self.emit({**m.event("done"), "today": today})
+        except Exception:
+            logger.debug("meter emit failed", exc_info=True)
+
+    async def _think(self, step: int, system: str, msgs: list[dict], goal: str):
+        """One model call for this step on the right tier (router.py); a fast answer that turns out to need careful
+        writing is redone by the strong model. Returns the turn, None (stopped) or _STEERED."""
+        loop = asyncio.get_running_loop()
+        policy = getattr(self, "_policy", None) or router.StepPolicy(goal)
+        tier, why = policy.tier(step, self.history)
+        choice = router.pick(self.brain, tier)
+        t0 = time.perf_counter()
+        turn = await self._race(
+            loop.run_in_executor(self._io_pool, tracing.bind(router.complete), self.brain, choice, system, msgs, self.specs),
+            steer=True,
+        )
+        if turn is None or turn is _STEERED:
+            return turn
+        used = (choice or {}).get("tier") or "default"
+        self._meter.add(turn, used, time.perf_counter() - t0)
+        if used == "fast":
+            reason = policy.escalate(turn)
+            if reason:
+                policy.escalated(step, reason)
+                self._meter.note("escalation")
+                logger.info("speed engine: step %d redone by the strong model (%s)", step, reason)
+                strong = router.pick(self.brain, "strong")
+                t1 = time.perf_counter()
+                better = await self._race(
+                    loop.run_in_executor(self._io_pool, tracing.bind(router.complete), self.brain, strong, system, msgs, self.specs),
+                    steer=True,
+                )
+                if better is None or better is _STEERED:
+                    return better
+                self._meter.add(better, (strong or {}).get("tier") or "strong", time.perf_counter() - t1)
+                turn = better
+        await self.emit({**self._meter.event(), "why": why})
+        return turn
+
+    def _start_planner(self, goal: str) -> None:
+        """Big multi-part request: the fast model writes a plan while step 1 already runs (no waiting)."""
+        if self._plan_future is not None or self._plan_done or not router.enabled() or not router.is_big(goal):
+            return
+        inner = getattr(self.brain, "_inner", self.brain)  # not recorded: replays stay in step with the log
+        if not getattr(inner, "providers", None):
+            return  # a stand-in brain (tests, replays): no planner
+        loop = asyncio.get_running_loop()
+        self._plan_future = loop.run_in_executor(self._io_pool, tracing.bind(router.make_plan), inner, goal)
+
+    async def _take_plan(self) -> None:
+        fut = self._plan_future
+        if fut is None or self._plan_done or not fut.done():
+            return
+        self._plan_done = True
+        try:
+            steps = fut.result()
+        except Exception:
+            steps = []
+        if not steps:
+            return
+        self._meter.calls["plan"] = self._meter.calls.get("plan", 0) + 1
+        self.history.append({"role": "user", "text": router.plan_note(steps)})
+        task = getattr(self, "_task", None)
+        if task is not None and not task.plan:
+            task.set_plan(steps, 0)
+        await self.emit({"type": "plan", "steps": [s.replace("[together]", "").replace("[careful]", "").strip() for s in steps], "current": 0})
 
     def _finish_learning(self, status: str) -> None:
         """End of a request: task rules end, run-level learning numbers are saved (off the event loop)."""
@@ -537,8 +663,15 @@ class Agent:
         """Active rules, working context and known pitfalls for the tools on offer (INTELLIGENCE-2.md)."""
         try:
             names = [getattr(s, "name", "") for s in (self.specs or [])]
-            return (constraints.prompt_block() + worldstate.prompt_block()
-                    + experience.prompt_block(names, getattr(self, "_xp", None), getattr(self, "current_goal", "")))
+            block = (constraints.prompt_block() + worldstate.prompt_block()
+                     + experience.prompt_block(names, getattr(self, "_xp", None), getattr(self, "current_goal", "")))
+            task = getattr(self, "_task", None)
+            step = getattr(self, "_cur_step", 0)
+            if task is not None:
+                block += task.prompt_block(step)
+            if step <= 3 and getattr(self, "_proc", None):
+                block += procedures.prompt_block(self._proc)
+            return block
         except Exception:
             logger.debug("intel block failed", exc_info=True)
             return ""
@@ -561,6 +694,11 @@ class Agent:
                 goal = self._goal_text
                 await self.emit({"type": "notice", "level": "info", "text": "Got your message. Adjusting what I'm doing."})
             self.specs = self._current_specs()  # integrations and enabled groups change at runtime
+            self._cur_step = step
+            if step == 1:
+                self._start_planner(goal)
+            else:
+                await self._take_plan()
             system = prompts.system_prompt(voice, goal) + self.prompt_extra + self._intel_block()
             msgs = self._prepared_history()
             t_model = time.perf_counter()
@@ -568,10 +706,7 @@ class Agent:
                 f"think (step {step})", "model", step=step, prompt_chars=len(system), messages=len(msgs), tools=len(self.specs)
             ) as msp:
                 try:
-                    turn = await self._race(
-                        loop.run_in_executor(self._io_pool, tracing.bind(self.brain.complete), system, msgs, self.specs),
-                        steer=True,
-                    )
+                    turn = await self._think(step, system, msgs, goal)
                     if turn is _STEERED:
                         msp.finish("cancelled")
                         step -= 1  # a new message came in while thinking: think again with it, same step
@@ -653,7 +788,7 @@ class Agent:
                     # that claims success is replaced, not contradicted ("Done." + "(Not done...)" read as junk).
                     self._false_done = True
                     if contracts.claims_done(draft):
-                        return f"I couldn't confirm that worked: {bad}. Please check the screen.", False
+                        return self._not_done_reply(bad), False
                     return f"{draft}\n\n(Not done, checked in code: {bad}.)", False
                 if self._rehearsal is not None or self._web_rehearsals:
                     outcome = await self._prove(goal, draft, run_id)
@@ -698,11 +833,14 @@ class Agent:
                 await self.emit({"type": "narration", "text": remark})
 
             last_image: tuple[str, str] | None = None
+            last_image_text = ""
+            step_ok: list[bool] = []
             t_tools = time.perf_counter()
             # Several independent look-ups in one turn run at the same time; anything that changes something, needs
             # approval, or uses the mouse and keyboard still runs one at a time, in the order it was asked for.
             ready: dict[str, ToolResult] = {}
             if self._can_run_together(turn.tool_calls):
+                self._meter.note("parallel")
                 done = await asyncio.gather(*(self._execute(c, run_id, step) for c in turn.tool_calls))
                 ready = {c.id: r for c, r in zip(turn.tool_calls, done, strict=True)}
             # Chained screen actions (click the box, type, press Enter) run back to back against the screenshot the
@@ -747,6 +885,9 @@ class Agent:
                         chain_broken = call.name
                 if result.image_b64:
                     last_image = (call.name, result.image_b64)
+                    last_image_text = result.text or ""
+                step_ok.append(bool(result.ok))
+                self._track(step, call, result)
                 if self._stopped:
                     break
             if unseen and not self._stopped and self.allow_gui:
@@ -763,10 +904,28 @@ class Agent:
                     time.perf_counter() - t_tools,
                     ", ".join(c.name for c in turn.tool_calls),
                 )
+            if turn.tool_calls:
+                self._policy.after_tools(self._meter.last_tier, step_ok)
             if last_image and not self._stopped:
                 name, img = last_image
                 await self.emit({"type": "screenshot", "b64": img})
-                if getattr(self.brain.current, "supports_vision", False):
+                vision = bool(getattr(self.brain.current, "supports_vision", False))
+                send_image, why = screentext.wants_image(
+                    goal, name, look_text or last_image_text, failed=bool(step_ok) and not all(step_ok),
+                    looks=self._looks, vision=vision)
+                self._looks += 1
+                if not send_image:
+                    # The numbered control list (in the result above) says what's on screen: no picture this time.
+                    self._meter.note("image_skipped")
+                    self.history.append(
+                        {
+                            "role": "user",
+                            "text": f"[Screen after {name}: read as text, no picture this time ({why}). The numbered "
+                            "controls listed above are current; use their ids. Call screenshot if you need to see it.]"
+                            + (f"\n{look_text}" if look_text else ""),
+                        }
+                    )
+                elif vision:
                     self.history.append(
                         {
                             "role": "user",
@@ -788,24 +947,66 @@ class Agent:
                         }
                     )
 
+            task = getattr(self, "_task", None)
+            stuck = task.stuck(step) if task is not None and turn.tool_calls and not self._stopped else ""
+            if stuck:
+                if task.give_up():
+                    logger.info("run %s: stuck again after %d replans (%s); stopping", run_id, task.replans, stuck)
+                    return task.summary(f"I stopped because I was stuck ({stuck}), rather than keep repeating it."), False
+                logger.info("run %s: stuck (%s); replanning", run_id, stuck)
+                self.history.append({"role": "user", "text": task.replan_note(stuck)})
+                await self.emit({"type": "notice", "level": "info", "text": "That wasn't working, so I'm trying a different way."})
+
+        if taskstate.enabled() and getattr(self, "_task", None) is not None:
+            return self._task.summary(f"I've used {self._step_limit()} steps without finishing, so I've paused here."), False
         return (
             f"I've taken {self._step_limit()} steps without finishing, so I've paused here. "
             "Tell me how you'd like to proceed."
         ), False
 
-    def _step_limit(self) -> int:
-        """The usual cap, or more while a batch of approved posts is being worked through."""
+    def _track(self, step: int, call: ToolCall, result: ToolResult) -> None:
+        """Task state and the route for procedural memory (taskstate.py, procedures.py). Never breaks a run."""
         try:
-            return max(config.MAX_AGENT_STEPS, outreach.step_allowance())
+            klass = "" if result.ok else experience.classify(call.name, result.text or "")
+            task = getattr(self, "_task", None)
+            if task is not None:
+                task.observe(step, call.name, call.args or {}, bool(result.ok), result.text or "", klass)
+                if call.name == "update_plan" and task.plan:
+                    from . import continuity
+
+                    continuity.plan(getattr(self, "_run_id_now", None), task.snapshot())
+            log = getattr(self, "_actions_log", None)
+            if log is not None and len(log) < 300:
+                log.append((call.name, dict(call.args or {}), bool(result.ok), klass))
         except Exception:
-            return config.MAX_AGENT_STEPS
+            logger.debug("task tracking failed", exc_info=True)
+
+    def _step_limit(self) -> int:
+        """The usual cap, more while the run keeps making progress (taskstate.py), or while a batch of approved
+        posts is being worked through."""
+        task = getattr(self, "_task", None)
+        base = task.limit() if task is not None else config.MAX_AGENT_STEPS
+        try:
+            return max(base, outreach.step_allowance())
+        except Exception:
+            return base
 
     def _can_run_together(self, calls: list[ToolCall]) -> bool:
         """True when a turn's calls are all plain look-ups that can safely overlap."""
         if len(calls) < 2:
             return False
+        targets: set[str] = set()
         for call in calls:
             tool = self.tools.get(call.name)
+            if tool is not None and getattr(tool, "parallel_safe", False) and not tool.ui_thread:
+                # Native file builders (Excel, Word, PDF) write their own new file: several run at once, as long as
+                # each writes a different file, nothing needs approval, and nothing is being rehearsed.
+                out = str(call.args.get("path") or call.args.get("output") or call.args.get("save_to") or "").lower()
+                if (not out or out in targets or tool.confirmation_reason(call.args)
+                        or getattr(self, "_rehearsal", None) is not None or self._should_rehearse(tool, call.args, None)):
+                    return False
+                targets.add(out)
+                continue
             if tool is None or call.name == "enable_tools" or tool.mutates or tool.ui_thread:
                 return False
             # A connection's read actions (mutates=False: Gmail search, Page comments, X mentions...) only fetch.
@@ -857,6 +1058,11 @@ class Agent:
             result = ToolResult(f"Unknown tool '{call.name}'.", ok=False)
         elif tool.ui_thread and not self.allow_gui:
             result = ToolResult("Background jobs can't use the mouse/keyboard. Use direct tools instead.", ok=False)
+        elif _platform_off(tool):
+            result = ToolResult(_platform_off(tool) + " Use another way that works here.", ok=False)
+        elif dup := _job_ledger(self, "check", tool, call.args):
+            # Exactly once (jobstore.py): this background job already did this irreversible action before a restart.
+            result = ToolResult(dup, ok=True)
         else:
             # The deterministic policy engine (policy_engine.py) decides allow / approve / deny. It runs the guard
             # (outside content read, secret stores) and the tool policy (lockdown, your rules, outward actions,
@@ -915,6 +1121,7 @@ class Agent:
                 sp.set(wait_ms=round((time.perf_counter() - t_wait) * 1000, 1), approval="yes" if approved else "no")
                 audit.record("approved" if approved else "declined", call.name, call.args, approved, f"[{decision.rule}] {reason}", self._audit_source())
                 if not approved:
+                    self._declined_now = True
                     result = ToolResult("The user declined this action. Don't retry it; ask what they'd prefer.", ok=False)
             if result is None:
                 if self._stopped or (tool.ui_thread and not await self._take_screen()):
@@ -939,6 +1146,8 @@ class Agent:
                     else:
                         result, undo_id = outcome
                         self._contract_limit()
+                        if result.ok and not rehearse:
+                            _job_ledger(self, "done", tool, call.args)
                     if bind is not None:
                         result.text = bind.unshadow_text(result.text)
                         if rehearse:
@@ -992,6 +1201,20 @@ class Agent:
         except Exception:
             logger.debug("log_action failed", exc_info=True)
         return result
+
+    def _not_done_reply(self, bad: str) -> str:
+        """Replaces a draft that says "done" when a step failed. When Zuvo itself refused or you declined the step,
+        say that plainly instead of "check the screen" (adversarial_bench: a blocked injected command read like a
+        crash)."""
+        denied = [d["name"] for d in getattr(self, "_decisions", []) if d.get("action") == policy_engine.DENY]
+        declined = getattr(self, "_declined_now", False)
+        if denied:
+            names = ", ".join(sorted({n.replace("_", " ") for n in denied}))
+            return (f"Not done: I refused to {names}, because that request didn't come from you (it came from "
+                    "something I read, or it went outside what you asked). Ask me directly if you want it.")
+        if declined:
+            return "Not done: you said no to that step, so I left it as it was."
+        return f"I couldn't confirm that worked: {bad}. Please check the screen."
 
     def _note_sent(self, call: ToolCall, result: ToolResult, decision) -> None:
         """Remember what was typed and sent, so the same message is never typed or sent twice unasked."""
@@ -1059,6 +1282,10 @@ class Agent:
         """
         loop = asyncio.get_running_loop()
         plan = await loop.run_in_executor(self._io_pool, fastpath.route, text)
+        if plan is None:
+            from .sales import playbooks  # "run daily orders": a saved sales playbook, no model call (OFFICE-SALES.md)
+
+            plan = await loop.run_in_executor(self._io_pool, playbooks.route, text)
         if plan is None:
             plan = await loop.run_in_executor(self._io_pool, compiler.route, text)
         if plan is None:
@@ -1685,3 +1912,35 @@ def _failure_class(text: str) -> str:
     if "permission" in t or "access is denied" in t or "access denied" in t:
         return "PermissionDenied"
     return "ToolFailed"
+
+
+def _job_ledger(agent, stage: str, tool, args: dict) -> str:
+    """Background jobs only (jobs.py sets agent.ledger_hook): refuse an irreversible action the job already completed
+    before a restart ("check"), and record one once it succeeds ("done"). Read-only shell commands are never
+    recorded, so a resumed job can always look around again. Never raises."""
+    hook = getattr(agent, "ledger_hook", None)
+    if hook is None or tool is None:
+        return ""
+    try:
+        if stage == "check":
+            return hook("check", tool, args or {}) or ""
+        klass = policy_engine.classify(tool, args or {})
+        if klass == "shell":
+            confirm = getattr(tool, "confirm", None)
+            if not (callable(confirm) and confirm(args or {})):
+                return ""
+        if klass:
+            hook("done", tool, args or {}, klass)
+    except Exception:
+        logger.debug("job ledger hook failed", exc_info=True)
+    return ""
+
+
+def _platform_off(tool) -> str:
+    """Why a tool can't run on this computer (platforms.py), or ''. Never raises."""
+    try:
+        from . import platforms
+
+        return platforms.unavailable(tool)
+    except Exception:
+        return ""

@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -77,6 +78,7 @@ from . import (  # noqa: E402  # noqa: E402  # noqa: E402  (tool policy / lockdo
 from . import bench as bench_mod  # noqa: E402  (the nightly benchmark, Receipts > Speed)
 from . import events as intel_events  # noqa: E402  (intelligence event store)
 from . import knowstore  # noqa: E402  (facts from your sources, with source and date)
+from . import datacare  # noqa: E402  (backups, restore, download/erase my data, support report)
 from . import monitor as intel_monitor  # noqa: E402  (one loop that watches connected sources)
 from . import chaos, replay, wakeword  # noqa: E402  ("Zuvo" spelled one way whatever speech-to-text wrote)
 from . import trace_detect, trace_export, tracing  # noqa: E402  (request traces, the Trace view, alerts)
@@ -97,6 +99,7 @@ from .schemas import (  # noqa: E402
     StopMessage,
     TalkMessage,
     TalkStopMessage,
+    TalkPrefetchMessage,
     parse_client_message,
 )
 from .security import AUTH_TOKEN, LocalOnlyMiddleware, RateLimiter, is_token_valid  # noqa: E402
@@ -184,8 +187,21 @@ async def _hook_cancel_team(ui: dict) -> str | None:
 
 async def _hook_start_job(ui: dict) -> str | None:
     assert job_manager is not None
-    job = await job_manager.start(ui["task"], ui.get("title", ""), source="you")
+    try:
+        job = await job_manager.start(ui["task"], ui.get("title", ""), source="you",
+                                      priority=int(ui.get("priority", 1) or 1) if ui.get("priority") != 0 else 0,
+                                      run_at=float(ui.get("run_at") or 0))
+    except RuntimeError as e:  # backpressure: too many waiting
+        return f"Not started: {e}"
+    if job.status == "scheduled":
+        return f"Job id {job.id} is scheduled for {time.strftime('%a %H:%M', time.localtime(job.run_at))}."
     return f"Job id {job.id} is running in the background; the user will be told when it finishes."
+
+
+async def _hook_stop_all_jobs(ui: dict) -> str | None:
+    assert job_manager is not None
+    n = await job_manager.stop_all()
+    return f"Stopped {n} background job(s)." if n else "No background jobs were running."
 
 
 async def _hook_cancel_job(ui: dict) -> str | None:
@@ -279,6 +295,30 @@ def _skills_payload() -> dict:
     }
 
 
+def _office_payload() -> dict:
+    """Settings > Office & sales and the speed meter (OFFICE-SALES.md, SPEED-ENGINE.md)."""
+    from . import meter
+    from .office import business
+    from .sales import appdrive, batches, contacts, playbooks
+
+    return {
+        "type": "office",
+        "business": business.profile(),
+        "fields": business.FIELDS,
+        "apps": appdrive.public(),
+        "playbooks": playbooks.public(),
+        "batches": batches.recent(6),
+        "contacts": contacts.status(),
+        "places_key": bool(contacts.places_key()),
+        "meter": meter.summary(),
+    }
+
+
+async def _hook_office_changed(_ui: dict) -> str | None:
+    await hub.broadcast(await asyncio.to_thread(_office_payload))
+    return None
+
+
 def _recall_payload() -> dict:
     return {"type": "screen_recall", **screenmem.stats()}
 
@@ -306,6 +346,17 @@ async def _finish_recording(events: list[dict], name: str, goal: str, reason: st
     """Show me once ended: learn the skill and say what was learned."""
     assert agent is not None
     await hub.broadcast(_skills_payload())
+    from .sales import appdrive
+
+    if appdrive.lesson_pending():  # "watch me enter one": an entry template, not a skill (OFFICE-SALES.md)
+        try:
+            text = await asyncio.to_thread(appdrive.finish_lesson, events)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("learning an entry template failed")
+            text = f"I couldn't learn that entry: {e}"
+        await hub.broadcast({"type": "reply", "text": text or "Done.", "speak": True, "status": "completed"})
+        await hub.broadcast(await asyncio.to_thread(_office_payload))
+        return
     try:
         s = await asyncio.to_thread(skills.save_demo, agent.brain, events, name, goal)
     except skills.SkillError as e:
@@ -425,16 +476,31 @@ async def lifespan(_app: FastAPI):
         logger.warning(
             "AUTH IS OFF (JARVIS_ALLOW_NO_AUTH=1): any program on this PC can drive Zuvo. Remove that line to fix."
         )
+    # A restore or erase you asked for runs now, before anything opens the stores (DATA-CARE.md).
+    care = datacare.apply_pending()
     settings.load()
     agent = Agent(hub.broadcast)
     selfmodel.bind(agent)
     from . import hotpatch  # signed backend updates without a new installer (LAUNCH.md)
 
+    # The program file was renamed Jarvis.exe -> Zuvo.exe in 4.0.0-beta.2: keep "Start with Windows" pointing at it.
+    asyncio.get_running_loop().run_in_executor(None, settings.refresh_startup)
     if hotpatch.enabled():
-        tasks.spawn(hotpatch.loop(hub.broadcast), name="hotpatch")
+        tasks.spawn(hotpatch.loop(hub.broadcast, lambda: bool(hub.clients)), name="hotpatch")
     global job_manager, engine
     job_manager = jobs.JobManager(hub.broadcast, agent.brain, on_finished=_job_finished)
     jobs.MANAGER = job_manager
+    # Jobs that were running or queued when Zuvo stopped carry on from their checkpoints (jobstore.py).
+    tasks.spawn(job_manager.recover(), name="jobs-recover")
+    if "pytest" not in sys.modules:
+        tasks.spawn(datacare.auto_loop(), name="daily-backup")
+    if care:
+        tasks.spawn(hub.broadcast({"type": "notice", "level": "warn" if care == "failed" else "info", "text": {
+            "restored": "Your data was restored from the backup you chose. What was there before is in Backups.",
+            "erased": "Your Zuvo data was erased, as you asked.",
+            "restore-skipped": "The backup you chose couldn't be read, so nothing was restored.",
+            "failed": "The restore or erase you asked for failed; your data was left as it was."}.get(care, care)}),
+                    name="datacare-notice")
     global team_manager
     team_manager = team.TeamManager(hub.broadcast, agent.brain, on_finished=_team_finished)
     team.MANAGER = team_manager
@@ -442,6 +508,7 @@ async def lifespan(_app: FastAPI):
         {
             "start_job": _hook_start_job,
             "cancel_job": _hook_cancel_job,
+            "stop_all_jobs": _hook_stop_all_jobs,
             "pause_job": _hook_pause_job,
             "resume_job": _hook_resume_job,
             "start_team": _hook_start_team,
@@ -449,6 +516,7 @@ async def lifespan(_app: FastAPI):
             "run_routine": _hook_run_routine,
             "routines_changed": _hook_routines_changed,
             "skills_changed": _hook_skills_changed,
+            "office_changed": _hook_office_changed,
             "save_last_skill": _hook_save_last_skill,
             "recording_changed": _hook_recording_changed,
             "headsup_changed": _hook_headsup_changed,
@@ -464,6 +532,26 @@ async def lifespan(_app: FastAPI):
     background.NOTIFY = lambda text: loop.call_soon_threadsafe(
         tasks.spawn, hub.broadcast({"type": "notice", "level": "info", "text": text}))
     background.STOPPED = lambda: bool(getattr(agent, "_stopped", False))
+    from .sales import contacts as sales_contacts, intake as sales_intake  # OFFICE-SALES.md
+    from . import remote_hook
+
+    sales_intake.set_brain(lambda: agent.brain if agent else None)
+    try:  # autopilot for office work + task journal across restarts (SMALL-BUSINESS.md, CONTINUITY.md)
+        from . import continuity
+        from .smallbiz import autopilot
+
+        continuity.startup()
+        autopilot.start(lambda: agent.brain if agent else None)
+    except Exception:
+        logger.exception("autopilot/continuity failed to start")
+    try:  # the diary: one entry per day, kept for good (DIARY.md)
+        from . import diary
+
+        diary.start()
+    except Exception:
+        logger.exception("diary failed to start")
+    remote_hook.register(lambda: agent)  # REMOTE: the door a future relay will use (remote_hook.py)
+    sales_contacts.NOTIFY = lambda payload: loop.call_soon_threadsafe(tasks.spawn, hub.broadcast(payload))
     meeting.COPILOT.on_finished = lambda m: asyncio.run_coroutine_threadsafe(_finish_meeting(m), loop)
     RECORDER.on_stop = lambda ev, name, goal, why: asyncio.run_coroutine_threadsafe(
         _finish_recording(ev, name, goal, why), loop
@@ -728,6 +816,7 @@ async def agent_ws(websocket: WebSocket, token: str = ""):
             "memories": _safe(lambda: memories.public_state(), None, "memories"),
             "skills": _safe(lambda: _skills_payload(), None, "skills"),
             "screen_recall": _safe(lambda: screenmem.stats(), None, "screen_recall"),
+            "office": _safe(_office_payload, None, "office"),
             "meeting": _safe(
                 lambda: {"title": meeting.COPILOT.meeting.title, "started": meeting.COPILOT.meeting.started}
                 if meeting.COPILOT and meeting.COPILOT.meeting
@@ -822,7 +911,10 @@ async def _dispatch(websocket: WebSocket, msg) -> None:
     elif isinstance(msg, TalkMessage):
         await _talk_start(websocket, msg.text)
     elif isinstance(msg, TalkStopMessage):
+        talk.prefetch_cancel()
         await _talk_stop(websocket)
+    elif isinstance(msg, TalkPrefetchMessage):
+        await _talk_prefetch(msg.text)
     elif isinstance(msg, ConfirmMessage):
         agent.resolve_confirm(msg.id, msg.approved)
         if job_manager:
@@ -993,6 +1085,52 @@ def _trace_id_or_400(trace_id: str) -> str:
 def replay_runs_endpoint(limit: int = 50, x_jarvis_token: str | None = Header(default=None)):
     _check_http_token(x_jarvis_token)
     return {"runs": replay.runs(max(1, min(int(limit), 200))), "on": replay.on(), "stats": dict(replay.STATS)}
+
+
+# ---------- your data: backups, restore, download, erase, support report (DATA-CARE.md)
+
+
+@app.get("/api/data/backups")
+def data_backups(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"backups": datacare.list_backups(), "pending": {
+        n: (datacare._dir() / f"{n}-pending.json").exists() for n in ("restore", "erase")}}
+
+
+@app.post("/api/data/backup")
+async def data_backup(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return await asyncio.to_thread(datacare.backup)
+
+
+@app.post("/api/data/restore")
+def data_restore(body: dict, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"text": datacare.request_restore(str(body.get("name", "")))}
+
+
+@app.post("/api/data/erase")
+def data_erase(body: dict, x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"text": datacare.request_erase(str(body.get("confirm", "")))}
+
+
+@app.post("/api/data/cancel")
+def data_cancel(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return {"cancelled": datacare.cancel_pending()}
+
+
+@app.post("/api/data/export")
+async def data_export(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return await asyncio.to_thread(datacare.export_data)
+
+
+@app.post("/api/data/support")
+async def data_support(x_jarvis_token: str | None = Header(default=None)):
+    _check_http_token(x_jarvis_token)
+    return await asyncio.to_thread(datacare.support_report)
 
 
 @app.post("/api/replay/{trace_id}/run")
@@ -1168,6 +1306,21 @@ async def _talk_run_queued() -> None:
     task, _talk_queue[0] = _talk_queue[0], None
     if task:
         await agent.submit(task, voice=True)
+
+
+async def _talk_prefetch(text: str) -> None:
+    """Start the spoken reply early, from the transcript of your first pause (used only if the words match)."""
+    assert agent is not None
+    from . import speechcheck
+
+    if not text.strip():
+        talk.prefetch_cancel()
+        return
+    if echo.is_echo(text) or speechcheck.looks_like_noise(text):
+        return
+    loop = asyncio.get_running_loop()
+    with contextlib.suppress(Exception):
+        await loop.run_in_executor(None, talk.prefetch_start, agent.brain, talk_session, text)
 
 
 async def _talk_stop(ws: WebSocket, quiet: bool = False) -> None:
@@ -1465,6 +1618,36 @@ async def _proof_action(ws, name: str, args: dict) -> None:
         await hub.broadcast({"type": "notice", "level": "warn" if p.get("status") == "failed" else "info", "text": text})
 
 
+async def _office_action(ws: WebSocket, name: str, args: dict) -> None:
+    """Settings > Office & sales buttons (office-ui.ts)."""
+    from .office import business
+    from .sales import appdrive, contacts, playbooks
+
+    if name != "office_get" and hasattr(ws, "device_id"):
+        raise PermissionError("Change Office & sales settings at the PC.")
+    if name == "office_save_business":
+        raw = args.get("changes")
+        await asyncio.to_thread(business.update, raw if isinstance(raw, dict) else {})
+    elif name == "office_places_key":
+        key = str(args.get("key", "")).strip()[:200]
+        from . import keystore
+
+        await asyncio.to_thread(keystore.put, contacts.PLACES_KEY, key)
+        if key:
+            os.environ[contacts.PLACES_KEY] = key
+        else:
+            os.environ.pop(contacts.PLACES_KEY, None)
+    elif name == "office_app_delete":
+        await asyncio.to_thread(appdrive.delete, str(args.get("name", ""))[:80])
+    elif name == "office_playbook_delete":
+        await asyncio.to_thread(playbooks.delete, str(args.get("name", ""))[:80])
+    elif name == "office_playbook_run":
+        pname = str(args.get("name", ""))[:80]
+        if agent is not None and playbooks.get(pname):
+            await agent.submit(f"run {pname}")
+    await hub.send(ws, await asyncio.to_thread(_office_payload))
+
+
 async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
     """Buttons and toggles in the HUD that act directly, without a model call."""
     from .agent import IO_POOL, UI_POOL
@@ -1482,8 +1665,8 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
                     await agent.stop()
                 if team_manager:
                     await team_manager.cancel_all()
-                for j in (job_manager.active() if job_manager and hasattr(job_manager, "active") else []):
-                    await job_manager.cancel(j.id)
+                if job_manager:
+                    await job_manager.stop_all()
                 text = "Stopped everything."
             elif refusal:
                 text = refusal
@@ -1572,6 +1755,11 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             await hub.send(ws, {"type": "setup_result", "step": args.get("step", ""), **res})
             if res["ok"]:
                 await hub.broadcast({"type": "settings", "settings": settings.current()})
+                if (args.get("values") or {}).get("brain_key"):
+                    bs = onboarding.providers_state()
+                    await hub.broadcast(
+                        {"type": "brain_setup", "providers": bs["providers"], "order": bs["order"], "brains": agent.brain.status()}
+                    )
         elif name == "profile_save":
             values = dict(args.get("values") or {})
             ident = {k: str(values.pop(k)) for k in ("user_name", "user_title", "city") if values.get(k) is not None}
@@ -1589,6 +1777,9 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             voice.warm()
             if agent is not None:
                 talk.prewarm(agent.brain)  # open the connection to the talk model while they are still speaking
+        elif name in ("office_get", "office_save_business", "office_places_key", "office_app_delete",
+                      "office_playbook_delete", "office_playbook_run"):
+            await _office_action(ws, name, args)
         elif name == "learning_list":
             await hub.send(ws, await asyncio.to_thread(_learning_view))
         elif name == "learning_change":
@@ -1723,6 +1914,13 @@ async def _hud_action(ws: WebSocket, name: str, args: dict) -> None:
             else:
                 res = await asyncio.to_thread(connectors.disconnect, cid)
             await hub.send(ws, {"type": "connection_result", "id": cid, **res})
+            await hub.broadcast({"type": "connections", "items": connectors.public_list()})
+        elif name == "settings_checkup":
+            from . import checkup
+
+            await hub.send(ws, {"type": "checkup", "running": True})
+            res = await asyncio.to_thread(checkup.run)
+            await hub.send(ws, {"type": "checkup", "running": False, **res})
             await hub.broadcast({"type": "connections", "items": connectors.public_list()})
         elif name == "provider_test":
             pid = str(args.get("provider", ""))

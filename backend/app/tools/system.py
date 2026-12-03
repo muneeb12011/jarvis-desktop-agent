@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import time
+import sys
 from pathlib import Path
 
 from ..autonomy import HardConfirm
@@ -561,8 +562,55 @@ _HARD_SHELL = re.compile(
 )
 
 
+# macOS and Linux: the same tool runs the command in bash (or sh), with POSIX rules of the same strictness.
+_POSIX_READ_ONLY = re.compile(
+    r"^\s*(ls|pwd|echo|cat|head|tail|wc|which|type|whoami|hostname|uname|date|df|du|free|uptime|ps|id|file|stat|"
+    r"grep|rg|tree|sw_vers|lsb_release|nproc|lscpu|ip\s+(?:a|addr)\b|ifconfig|ping\s+-c|"
+    r"find\b(?![^|;&]*-(?:delete|exec|ok|fprint))|python3?\s+--version|node\s+--version|"
+    r"git\s+(?:status|log|diff|show|branch\s*$|remote\s+-v))(\s|$)",
+    re.IGNORECASE,
+)
+_POSIX_DANGER = re.compile(
+    r"(\brm\b|\brmdir\b|\bmv\b|\bcp\b|>|\btee\b|\bsudo\b|\bsu\b|\bchmod\b|\bchown\b|\bkill|\bdd\b|\bmkfs|"
+    r"\bcurl\b|\bwget\b|install|\bapt|\bbrew\b|\bpip3?\b|\bnpm\b|\bsed\b[^|;&]*\s-i|\btruncate\b|\bln\b|"
+    r"\btouch\b|\bmkdir\b|\bcrontab\b|\bsystemctl\b|\blaunchctl\b|\$\(|`|\beval\b|\bexec\b|\bsource\b|^\s*\.)",
+    re.IGNORECASE,
+)
+_POSIX_HARD = re.compile(
+    r"(\bsudo\b|\bsu\b\s|\bdoas\b|\brm\b[^|;&]*\s-\w*[rR]|\brm\b[^|;&]*--recursive|\bmkfs|\bdd\b[^|;&]*\bof=|"
+    r"\bshutdown\b|\breboot\b|\bhalt\b|\bpoweroff\b|\bchmod\s+-R|\bchown\s+-R|"
+    r"\b(?:curl|wget)\b[^;&]*\|\s*(?:ba|z|da)?sh\b|>\s*/dev/(?:sd|nvme|disk|hd)|\bcrontab\s+-r|"
+    r"\bsystemctl\s+(?:disable|stop|mask)|\blaunchctl\s+(?:unload|remove|bootout)|\.ssh\b|id_rsa|keychain|"
+    r"\bsecurity\s+(?:delete|find)-|\buserdel\b|\bpasswd\b|\biptables\b|\bufw\b|"
+    r"\bgit\s+(?:push|pull|reset\s+--hard|clean\b[^|;&]*-\w*f|rebase|branch\s+-D|filter-branch|filter-repo)|"
+    r"--force(?:-with-lease)?\b|:\(\)\s*\{)",
+    re.IGNORECASE,
+)
+
+
+def _posix() -> bool:
+    """bash/sh rules and execution (macOS, Linux), or PowerShell (Windows). JARVIS_SHELL_DIALECT overrides."""
+    d = os.environ.get("JARVIS_SHELL_DIALECT", "").strip().lower()
+    if d in ("powershell", "posix"):
+        return d == "posix"
+    return not IS_WINDOWS
+
+
+def _shell_name() -> str:
+    return "bash" if (_posix() and shutil.which("bash")) else ("sh" if _posix() else "PowerShell")
+
+
 def _confirm_shell(args: dict) -> str | None:
     cmd = str(args.get("command", ""))
+    if _posix():
+        if re.search(r"\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|keychain|\bsecurity\s+find-|(^|[\s/\"'])\.env\b|"
+                     r"\.aws/credentials|\.git-credentials|\.netrc", cmd, re.IGNORECASE):
+            return HardConfirm(f"This {_shell_name()} command touches passwords or keys. Run it?\n{cmd}")
+        segments = re.split(r"[;|&\n]", cmd)
+        if all(_POSIX_READ_ONLY.match(s) for s in segments if s.strip()) and not _POSIX_DANGER.search(cmd):
+            return None
+        reason = f"Run this {_shell_name()} command?\n{cmd}"
+        return HardConfirm(reason) if _POSIX_HARD.search(cmd) else reason
     segments = re.split(r"[;|&]", cmd)
     if all(_READ_ONLY.match(s) for s in segments if s.strip()) and not _DANGER_HINTS.search(cmd):
         return None
@@ -572,9 +620,13 @@ def _confirm_shell(args: dict) -> str | None:
 
 @tool(
     "run_powershell",
-    "Run a PowerShell command and return its output. Use for anything the other tools can't do "
-    "(file management, network info, installed programs, git, system settings). Read-only commands run "
-    "immediately; anything that changes the system asks the user first.",
+    ("Run a PowerShell command and return its output. Use for anything the other tools can't do "
+     "(file management, network info, installed programs, git, system settings). Read-only commands run "
+     "immediately; anything that changes the system asks the user first.") if IS_WINDOWS else
+    (f"Run a shell command in {'bash' if shutil.which('bash') else 'sh'} on this "
+     f"{'Mac' if sys.platform == 'darwin' else 'Linux computer'} and return its output (write bash/POSIX "
+     "commands, not PowerShell). Use for anything the other tools can't do (files, git, installed programs, "
+     "network info). Read-only commands run immediately; anything that changes the system asks the user first."),
     {
         "command": {"type": "string"},
         "timeout_seconds": {"type": "integer"},
@@ -587,6 +639,8 @@ def _confirm_shell(args: dict) -> str | None:
 )
 def run_powershell(command: str, timeout_seconds: int = 60, working_folder: str = "") -> ToolResult:
     timeout = max(5, min(int(timeout_seconds or 60), 600))
+    if _posix():
+        return _run_posix(command, timeout, working_folder)
     if working_folder and working_folder.strip():
         from ..platform_utils import resolve_path
 
@@ -600,6 +654,29 @@ def run_powershell(command: str, timeout_seconds: int = 60, working_folder: str 
         return ToolResult(f"Command timed out after {timeout}s.", ok=False)
     except FileNotFoundError:
         return ToolResult("PowerShell isn't available on this system.", ok=False)
+    text = (out.stdout or "").strip()
+    err = (out.stderr or "").strip()
+    body = text[:6000] or "(no output)"
+    if err:
+        body += f"\n[stderr]\n{err[:2000]}"
+    return ToolResult(f"exit code {out.returncode}\n{body}", ok=out.returncode == 0)
+
+
+def _run_posix(command: str, timeout: int, working_folder: str = "") -> ToolResult:
+    """macOS/Linux: the command in bash (or sh), in the folder asked for, with a time limit. No stdin."""
+    shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+    cwd = None
+    if working_folder and working_folder.strip():
+        from ..platform_utils import resolve_path
+
+        cwd = str(resolve_path(working_folder))
+    try:
+        out = subprocess.run([shell, "-c", command], capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                             stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return ToolResult(f"Command timed out after {timeout}s.", ok=False)
+    except OSError as e:
+        return ToolResult(f"Couldn't start the shell: {e}", ok=False)
     text = (out.stdout or "").strip()
     err = (out.stderr or "").strip()
     body = text[:6000] or "(no output)"

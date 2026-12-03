@@ -54,7 +54,7 @@ PRIVATE_TITLE = re.compile(
     re.I,
 )
 _PASSWORD_APPS = ("1password", "bitwarden", "keepass", "lastpass", "dashlane", "keeper", "nordpass", "protonpass")
-_SKIP_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroker.exe", "jarvis.exe"}
+_SKIP_APPS = {"lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroker.exe", "jarvis.exe", "zuvo.exe"}
 _WORD = re.compile(r"[\w@.\-']+", re.UNICODE)
 
 

@@ -13,6 +13,7 @@
 interface FeedsFact {
   id: string; subject: string; text: string; topic: string; kind: string; source: string; source_name: string; url: string;
   observed: number; checked: number; fresh: boolean; date: string; conflict: string | null; confirms: number; also: string[];
+  trust?: { level: "verified" | "likely" | "unverified" | "disputed" | "doubtful"; why: string; sources: number };
   versions?: number; status: string; for_you?: string[];
 }
 interface FeedsReport { id: string; topic: string; status: string; started: number; finished: number | null; summary: string; sources: { n: number; title: string; url: string; site: string }[]; facts: number; error: string }
@@ -118,6 +119,10 @@ function feedsStyles() {
 .feeds-badge.fresh { color: var(--good, #3ee0c0); }
 .feeds-badge.stale { color: var(--text-3, #6d7383); }
 .feeds-badge.conflict { color: var(--warm, #ff9a3c); }
+.feeds-badge.trust-verified { color: var(--good, #3ee0c0); }
+.feeds-badge.trust-likely { color: var(--text-2, #a7adbb); }
+.feeds-badge.trust-unverified { color: var(--warm, #ff9a3c); }
+.feeds-badge.trust-disputed, .feeds-badge.trust-doubtful { color: var(--danger, #ff5c7a); }
 .feeds-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .feeds-actions button { font-size: 11.5px !important; padding: 2px 10px !important; }
 .feeds-versions { list-style: none; margin: 2px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--border, rgba(255,255,255,.1)); display: grid; gap: 3px; font-size: 12px; color: var(--text-2, #a7adbb); }
@@ -274,6 +279,8 @@ function feedsCard(f: FeedsFact): HTMLElement {
   const head = feedsEl("div", "feeds-card-head");
   head.append(feedsEl("span", "feeds-site", f.source_name || f.source), feedsEl("span", "", feedsAgo(f.observed)));
   if (f.topic) head.append(feedsEl("span", "feeds-topic", f.topic));
+  const trust = feedsTrust(f);
+  if (trust && f.trust && f.trust.level !== "likely") head.append(trust);
   const cut = f.text.indexOf(". ");
   const title = cut > 20 ? f.text.slice(0, cut) : f.text;
   const rest = cut > 20 ? f.text.slice(cut + 2) : "";
@@ -338,12 +345,25 @@ function feedsBadge() {
   dot.textContent = n > 9 ? "9+" : String(n);
 }
 
+/** How much to believe it: checked against other sources and the site's reputation (backend sense.py). */
+const FEEDS_TRUST: Record<string, string> = {
+  verified: "confirmed", likely: "reliable source", unverified: "unconfirmed", disputed: "disputed", doubtful: "doubtful",
+};
+function feedsTrust(f: FeedsFact): HTMLElement | null {
+  if (!f.trust || f.trust.level === "disputed") return null; // "sources disagree" already says it
+  const b = feedsEl("span", "feeds-badge trust-" + f.trust.level, FEEDS_TRUST[f.trust.level] || f.trust.level);
+  b.title = f.trust.why;
+  return b;
+}
+
 function feedsFact(f: FeedsFact, opts: { keep?: boolean } = {}): HTMLElement {
   const li = feedsEl("li", "feeds-item" + (f.fresh ? "" : " stale") + (f.conflict ? " conflict" : ""));
   li.appendChild(feedsEl("div", "feeds-text", f.text));
   const meta = feedsEl("div", "feeds-meta");
   meta.append(feedsEl("span", "feeds-badge " + (f.fresh ? "fresh" : "stale"), f.fresh ? "fresh" : "may be out of date"));
   if (f.conflict) meta.append(feedsEl("span", "feeds-badge conflict", "sources disagree"));
+  const trust = feedsTrust(f);
+  if (trust) meta.append(trust);
   if (f.for_you && f.for_you.length) meta.append(feedsEl("span", "feeds-badge fresh", "for you: " + f.for_you.join(", ")));
   meta.append(feedsEl("span", "", f.source_name || f.source), feedsEl("span", "", f.date + " · " + feedsAgo(f.observed)));
   if (f.also && f.also.length) meta.append(feedsEl("span", "", "also: " + f.also.slice(0, 3).join(", ")));

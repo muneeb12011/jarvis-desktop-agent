@@ -80,7 +80,7 @@ _SOCIAL = {"read_feed", "find_leads", "enrich_lead", "lead_detail", "plan_commen
 _DOCUMENT = {"search_documents", "read_table", "meeting_notes", "check_data"}
 _LOCAL = {"list_dir", "find_files", "code_read", "code_search", "code_outline", "code_symbol", "code_map", "git_diff", "git_log"}
 # Content other people may have written even though a local tool returned it.
-_UNTRUSTED_OUTPUT = {"clipboard_read", "clipboard_history", "read_window_text", "screen_recall_search", "screen_recall_at", "job_result", "ai_agent_detail", "ai_agents_overview"}
+_UNTRUSTED_OUTPUT = {"clipboard_read", "re_strings", "re_inspect", "re_data", "re_api", "re_unpack", "clipboard_history", "read_window_text", "screen_recall_search", "screen_recall_at", "job_result", "ai_agent_detail", "ai_agents_overview"}
 _LOW_OUTPUT = {
     "screenshot", "click_element", "wait", "the screen", "activity_search", "activity_report", "what_was_i_doing",
     "team_status", "recent_headsups", "weather",

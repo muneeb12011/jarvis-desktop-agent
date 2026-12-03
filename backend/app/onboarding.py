@@ -209,12 +209,32 @@ def is_done() -> bool:
     return any(getattr(config, spec["key_attr"], "") for spec in PROVIDERS if spec["key_attr"])
 
 
+# The brains the first-run wizard offers, free ones first. Everything else is under Settings > Brain.
+WIZARD_BRAINS = ("groq", "gemini", "openrouter", "cerebras", "mistral", "anthropic", "openai", "deepseek")
+
+
+def _keyed_brain() -> str:
+    """The first brain in the failover order that has a key saved, else any brain with a key, else ""."""
+    for pid in _active_order() + [p["id"] for p in PROVIDERS]:
+        if _ready(pid):
+            return pid
+    return ""
+
+
 def state() -> dict:
-    key = config.GEMINI_API_KEY
+    pid = _keyed_brain()
+    key = getattr(config, _BY_ID[pid]["key_attr"], "") if pid else ""
     return {
         "done": is_done(),
         "has_key": bool(key),
         "key_hint": f"...{key[-4:]}" if len(key) > 8 else "",
+        "brain": pid,
+        "brain_label": _BY_ID[pid]["label"] if pid else "",
+        "brains": [
+            {"id": b, "label": _BY_ID[b]["label"], "free": _BY_ID[b]["free"], "key_url": _BY_ID[b]["key_url"]}
+            for b in WIZARD_BRAINS
+            if b in _BY_ID
+        ],
         "user_name": config.USER_NAME,
         "user_title": config.USER_TITLE,
         "city": config.HOME_CITY,
@@ -273,6 +293,15 @@ def test_gemini_key(key: str) -> tuple[bool, str]:
 
 def save(values: dict, brain=None) -> dict:
     """Apply wizard answers. Returns {"ok", "message", "state"}."""
+    if values.get("brain_key"):
+        # The wizard's "give me a brain" step: any provider, checked with a real call, then switched on first.
+        pid = _canon(values.get("brain_provider") or "gemini")
+        if pid not in _BY_ID or not _BY_ID[pid]["key_attr"]:
+            return {"ok": False, "message": "Pick one of the listed brains.", "state": state()}
+        order = [pid] + [p for p in _active_order() if p != pid]
+        res = save_providers({"keys": {pid: str(values["brain_key"])}, "order": order}, brain)
+        msg = f"Key works. I'm thinking with {_BY_ID[pid]['label']} now." if res["ok"] else res["message"]
+        return {"ok": res["ok"], "message": msg, "state": state()}
     env_updates: dict[str, str] = {}
     if values.get("gemini_key"):
         ok, msg = test_gemini_key(str(values["gemini_key"]))
@@ -321,9 +350,38 @@ def _active_order() -> list[str]:
     return order
 
 
+def _ready(pid: str) -> bool:
+    """An online brain with its key saved (Ollama and keyless brains may not be reachable, so they don't count)."""
+    spec = _BY_ID.get(pid)
+    return bool(spec and spec["key_attr"] and getattr(config, spec["key_attr"], ""))
+
+
+def _first_unready(order: list[str]) -> int:
+    """Where a newly keyed brain goes: after the brains that already work, before keyless ones and Ollama."""
+    for i, pid in enumerate(order):
+        if not _ready(pid):
+            return i
+    return len(order)
+
+
+def _effective_order() -> list[str]:
+    """The brains really in use: the switched-on ones plus every other keyed brain kept as a backup
+    (providers.with_saved_keys). Settings shows exactly these as on, so a switch never lies."""
+    try:
+        names = providers.with_saved_keys(_active_order())
+    except Exception:  # noqa: BLE001 - fall back to the plain list
+        return _active_order()
+    out: list[str] = []
+    for n in names:
+        pid = _canon(n)
+        if pid in _BY_ID and pid not in out:
+            out.append(pid)
+    return out or _active_order()
+
+
 def providers_state() -> dict:
     """What the Settings sheet shows. Never includes a full key, only the last four characters."""
-    order = _active_order()
+    order = _effective_order()
     rows = []
     for spec in PROVIDERS:
         key = getattr(config, spec["key_attr"], "") if spec["key_attr"] else ""
@@ -603,13 +661,30 @@ def save_providers(values: dict, brain=None) -> dict:
         setattr(config, attr, value)
         os.environ[env_name] = value
 
+    # A brain that was in use and is now switched off stays off, even though its key is kept (otherwise the
+    # automatic backups would bring it straight back and the switch would do nothing).
+    off = [p for p in (getattr(config, "LLM_OFF", []) or []) if p in _BY_ID]
+    if order_in is not None:
+        for pid in _effective_order():
+            if pid not in order and pid not in off:
+                off.append(pid)
+    off = [p for p in off if p not in order and not str(keys.get(p, "")).strip()]
+    if off != list(getattr(config, "LLM_OFF", []) or []):
+        config.LLM_OFF = off
+        env_updates["LLM_OFF"] = ",".join(off)
+        os.environ["LLM_OFF"] = env_updates["LLM_OFF"]
+
+    turned_on: list[str] = []
     for pid, key in keys.items():
         spec = _BY_ID[pid]
         key = str(key).strip()
         if key and spec["key_attr"]:
             apply(spec["key_env"], spec["key_attr"], key)
-            if order_in is None and pid not in order:
-                order.append(pid)
+            if pid not in order:
+                # Pasting a key that works means "use it". Leaving its switch off used to save the key and then
+                # keep asking for Ollama, which is what a fresh PC with only a Groq key ran into.
+                order.insert(_first_unready(order), pid)
+                turned_on.append(spec["label"])
     for pid in clear:
         spec = _BY_ID[pid]
         if spec["key_attr"]:
@@ -634,6 +709,8 @@ def save_providers(values: dict, brain=None) -> dict:
         brain.reset()
 
     message = "Saved."
+    if turned_on:
+        message += f" Switched on {', '.join(turned_on)}, so I'm using it now."
     if swapped:
         message += " " + "; ".join(swapped) + "."
     keyless = [

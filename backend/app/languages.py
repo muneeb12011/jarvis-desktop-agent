@@ -54,6 +54,24 @@ def split_by_script(text: str) -> list[tuple[str, str]]:
     return [(s, t) for s, t in runs if t.strip()]
 
 
+def speech_runs(text: str) -> list[tuple[str, str]]:
+    """Runs to speak, each with the voice for its script. A short English bit inside an Urdu sentence (an app name,
+    "OK", "email") is read by the Urdu voice too, so an Urdu reply sounds like one Urdu speaker instead of jumping
+    to an English voice for one word. Longer English stays with the English voice."""
+    runs = split_by_script(text)
+    if not any(s == "ur" for s, _ in runs):
+        return runs
+    out: list[list[str]] = []
+    for script, part in runs:
+        if script == "en" and len(re.findall(r"[A-Za-z0-9]+", part)) <= 3:
+            script = "ur"
+        if out and out[-1][0] == script:
+            out[-1][1] += part
+        else:
+            out.append([script, part])
+    return [(s, t) for s, t in out]
+
+
 def rules(spoken: bool) -> str:
     """The language instruction for the system prompt. Empty when only English is in use and nothing needs saying."""
     from . import standing_prefs
@@ -68,16 +86,32 @@ def rules(spoken: bool) -> str:
             "LANGUAGE: If the user speaks or writes Urdu (in Urdu script or in Roman letters), answer in Urdu the "
             "same way, keeping English for technical words, app and file names." + pure + "\n\n"
         )
+    if config.LANGUAGE == "ur":
+        # Urdu mode: real Urdu, not English with an Urdu word or two. Before, the rule asked for "a natural mix" and
+        # kept English for "anything they said in English", so most replies came out mostly English and were read
+        # by the English voice.
+        return (
+            "LANGUAGE: The user chose Urdu. Reply in proper, natural Urdu (اردو) written in Urdu script, the way an "
+            "educated Pakistani speaks it, even when their message has English words in it. Use everyday Urdu words "
+            "(شکریہ، ضرور، ابھی، ہو گیا، کھول دیا، بھیج دیا، فائل، فولڈر) instead of English ones, and Urdu, not Hindi, "
+            "vocabulary (شکریہ not dhanyavaad). Never write Urdu in Roman letters: your reply is read aloud by an Urdu "
+            "voice, and Roman letters are read by the English voice. Leave in Latin letters only names that have no "
+            "Urdu form: app and website names, file names, paths, commands, email addresses and code. Example: "
+            "'جی، ہو گیا۔ Chrome کھل گیا ہے اور فائل ڈیسک ٹاپ پر محفوظ کر دی ہے۔' Numbers may stay as digits. If they "
+            "clearly switch to English and ask for English, answer in English. File names, paths, commands and tool "
+            "arguments are always exact and never translated." + pure + "\n\n"
+        )
     where = (
         "Your reply is read aloud by an Urdu voice, so write every Urdu word in Urdu script, never in Roman letters."
         if spoken
         else "If they typed Roman Urdu (like 'folder bana do'), you may answer in Roman Urdu; otherwise use Urdu script."
     )
-    only = " Reply in Urdu unless they switch to English." if config.LANGUAGE == "ur" else ""
     return (
         "LANGUAGE: The user speaks Urdu and English mixed, the way people in Pakistan do. Answer in the language "
         "they just used: Urdu when they speak Urdu, English when they speak English, a natural mix when they mix."
-        f"{only} {where} Keep English for technical words, app and file names, numbers and anything they said in "
+        f" {where} Keep English for technical words, app and file names, numbers and anything they said in "
         "English, the way a friendly Pakistani colleague talks: 'ہاں جی، ہو گیا۔ Chrome کھل گیا ہے۔' File names, "
         "paths, commands and tool arguments are always exact and never translated." + pure + "\n\n"
     )
+
+

@@ -41,6 +41,7 @@ _CREDIT = re.compile(r"credit balance|insufficient[_ ](?:quota|funds|balance)|bi
 _QUOTA = re.compile(r"\b429\b|quota|rate.?limit|too many requests|resource.?exhausted|busy", re.I)
 _AUTH = re.compile(r"\b401\b|\b403\b|invalid.{0,12}(?:api.?)?key|unauthori[sz]ed|permission.?denied|authentication", re.I)
 _MODEL = re.compile(r"model_not_found|model .{0,80}(?:does not exist|not found|no longer available|decommissioned)", re.I)
+_SIZE = re.compile(r"too big for the plan|request too large|tokens per minute", re.I)
 _LOCAL = re.compile(r"localhost|127\.0\.0\.1|11434", re.I)
 
 
@@ -69,6 +70,8 @@ def _kind(text: str) -> str:
         return "model"
     if _CREDIT.search(text):
         return "credit"
+    if _SIZE.search(text):
+        return "size"
     if _AUTH.search(text):
         return "auth"
     if _QUOTA.search(text):
@@ -96,6 +99,19 @@ def _names(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _any_online_key() -> bool:
+    """True when any online brain has a key saved (so a lone Ollama failure isn't a fresh install)."""
+    try:
+        from . import providers
+
+        for name, cls in providers._REGISTRY.items():
+            if name != "ollama" and cls().configured:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 - wording only; never break the error path
+        return True
+
+
 def explain(message: str, online: Callable[[], bool] = internet_up) -> str:
     """One or two plain sentences for a ProviderError message."""
     failures = split_failures(message)
@@ -103,16 +119,23 @@ def explain(message: str, online: Callable[[], bool] = internet_up) -> str:
     for name, text in failures:
         kinds.setdefault(_kind(text), []).append(_label(name))
 
-    # Problems the person can fix in Settings come first: they are the ones worth saying.
+    # Problems the person can fix in Settings come first: they are the ones worth saying. When two brains fail for
+    # different reasons (Groq's key is wrong AND Gemini's free quota is used up), say both, so the person knows
+    # fixing one key isn't the whole story.
+    said: list[str] = []
     if "auth" in kinds:
-        who = _names(kinds["auth"])
-        return f"{who} rejected my API key. Check the key in Settings, Brain, or add a different AI there."
+        said.append(f"{_names(kinds['auth'])} rejected my API key, so make a new key and paste it in Settings, Brain.")
     if "credit" in kinds:
-        who = _names(kinds["credit"])
-        return f"The {who} account has no credit left. Top it up, or switch to a free AI in Settings, Brain."
+        said.append(f"The {_names(kinds['credit'])} account has no credit left. Top it up, or switch to a free AI in Settings, Brain.")
     if "model" in kinds:
-        who = _names(kinds["model"])
-        return f"The model I'm set to use on {who} no longer exists. Pick another one in Settings, Brain."
+        said.append(f"The model I'm set to use on {_names(kinds['model'])} no longer exists. Pick another one in Settings, Brain.")
+    if "size" in kinds:
+        said.append(f"{_names(kinds['size'])}'s free plan only allows small requests with this model, and mine are "
+                    "bigger. Pick another model for it in Settings, Brain, or add a second AI key (Gemini is free).")
+    if said and "quota" in kinds:
+        said.append(f"{_names(kinds['quota'])} has used up its free limit for now.")
+    if said:
+        return " ".join(said[:3])
 
     net = kinds.get("network", [])
     remote = [k for k in kinds if k not in ("local",)]
@@ -126,6 +149,10 @@ def explain(message: str, online: Callable[[], bool] = internet_up) -> str:
         return (f"I've hit the usage limit on {who} for now. Try again in a minute, "
                 "or add another AI key in Settings, Brain so I can switch over.")
     if kinds.keys() == {"local"}:
+        if not _any_online_key():
+            # A fresh install: no online key yet and no Ollama. Ask for the key, which is the easy fix.
+            return ("I don't have an AI key yet. Open Settings, Brain and paste a free key (Groq or Gemini, "
+                    "each takes a minute to get), then ask me again.")
         return "My local AI (Ollama) isn't running. Start Ollama, or add an online AI key in Settings, Brain."
 
     detail = failures[0][1] if failures else message

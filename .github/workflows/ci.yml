@@ -1,0 +1,49 @@
+# Every push and pull request: the test suite on Windows (Zuvo's main platform) and the privacy gate.
+# Added 2026-12-03 (ESSENTIALS.md). It has not run on GitHub yet: the first run may show Windows-only setup to fix.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      JARVIS_AUTH_TOKEN: ci-only-token-not-secret-1234567890
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      # Live benchmarks need a real model or desktop; everything else runs.
+      - run: >
+          python -m pytest -q -p no:cacheprovider
+          --ignore=tests/test_bench.py --ignore=tests/test_evals.py --ignore=tests/test_meeting.py
+          --deselect tests/test_red_team.py::test_red_team_corpus
+
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # Personal words to look for come from a repository secret (Settings > Secrets > ZUVO_PRIVACY_TERMS),
+      # never from the code. Without it, e-mails, phone numbers, home folders and keys are still checked.
+      - run: python tools/privacy_scan.py
+        env:
+          ZUVO_PRIVACY_TERMS: ${{ secrets.ZUVO_PRIVACY_TERMS }}
