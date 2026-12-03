@@ -111,12 +111,23 @@ ALTERNATIVES = [
 ]
 
 
+# A passing glitch (a timeout, a dropped connection, a busy server): the same call may well work a moment later, so it
+# gets more retries than an execution failure (adversarial_bench "transient" found Zuvo refusing the third try).
+_TRANSIENT = re.compile(
+    r"timed? ?out|timeout|connection (?:reset|aborted|refused|closed)|temporar(?:y|ily)|try again|\b(?:429|502|503|504)\b|"
+    r"too many requests|rate.?limit|service unavailable|server (?:is )?busy|network (?:is )?unreachable|econnreset",
+    re.I)
+MAX_TRANSIENT = 4  # tries of one exact call that keeps hitting glitches
+
+
 def classify(tool: str, text: str) -> str:
     t = text or ""
     if _DECLINED.search(t):
         return "declined"
     if _RULE.search(t) or "chrome.only" in t:
         return "tool_selection"
+    if _TRANSIENT.search(t):
+        return "transient"
     if _EXEC.search(t):
         return "execution"
     if _ENV.search(t):
@@ -185,7 +196,7 @@ def blind_retry(log: RunLog | None, name: str, args: dict) -> str:
     if log is None or not log.failed_calls:
         return ""
     n, klass, why = log.failed_calls.get(_call_key(name, args), (0, "", ""))
-    if (klass == "environment" and n >= 1) or (klass == "execution" and n >= 2):
+    if (klass == "environment" and n >= 1) or (klass == "execution" and n >= 2) or (klass == "transient" and n >= MAX_TRANSIENT):
         return (f"Not done: this exact {name} call already failed {n}x in this request ({why}). Repeating it won't "
                 "help: use a different method, or tell the user plainly what's wrong.")
     return ""
@@ -212,7 +223,7 @@ def record(tool: str, args: dict, ok: bool, text: str, seconds: float = 0.0, log
     klass = "" if ok else classify(tool, text)
     if log is not None and klass == "declined":
         log.declined |= _targets(args)
-    if log is not None and klass in ("environment", "execution"):
+    if log is not None and klass in ("environment", "execution", "transient"):
         key = _call_key(tool, args)
         n = log.failed_calls.get(key, (0, "", ""))[0]
         log.failed_calls[key] = (n + 1, klass, mask(text)[:120])

@@ -178,6 +178,124 @@ function phoneAgo(ts: number): string {
   return `${Math.round(s / 86400)} d ago`;
 }
 
+// ------------------------------------------------------------------ from another city: guide, check & fix, how it's protected
+
+interface PhoneAwayItem { key: string; ok: boolean; label: string; fix: string; auto?: boolean }
+interface PhoneAway { ready: boolean; address: string; items: PhoneAwayItem[]; note: string }
+let phoneAway: PhoneAway | null = null;
+let phoneAwayBusy = false;
+let phoneGuideOpen = false;
+
+const PHONE_LINKS = {
+  windows: "https://tailscale.com/download/windows",
+  android: "https://play.google.com/store/apps/details?id=com.tailscale.ipn",
+  iphone: "https://apps.apple.com/app/tailscale/id1470499037",
+  dns: "https://login.tailscale.com/admin/dns",
+  machines: "https://login.tailscale.com/admin/machines",
+  google2fa: "https://myaccount.google.com/signinoptions/two-step-verification",
+};
+
+async function phoneAwayCheck(fix = false) {
+  phoneAwayBusy = true;
+  renderPhoneSettings();
+  try {
+    if (fix) {
+      const r = await phoneApi<{ done: string[]; failed: string[]; check: PhoneAway }>("/away/fix", {});
+      phoneAway = r.check;
+      phoneNote = r.failed.length ? { ok: false, text: r.failed.join(" ") } : { ok: true, text: r.done.join(" ") || "Nothing to fix." };
+      phoneRefresh();
+    } else {
+      phoneAway = await phoneApi<PhoneAway>("/away");
+    }
+  } catch (e) {
+    phoneNote = { ok: false, text: (e as Error).message };
+  }
+  phoneAwayBusy = false;
+  renderPhoneSettings();
+}
+
+function phoneLink(label: string, url: string): HTMLButtonElement {
+  return phoneBtn(label, "ghost small", () => bridge.openExternal(url));
+}
+
+function phoneGuide(): HTMLElement {
+  const box = phoneEl("details", "phoneGuide");
+  box.open = phoneGuideOpen;
+  box.addEventListener("toggle", () => {
+    phoneGuideOpen = box.open;
+    if (box.open && !phoneAway && !phoneAwayBusy) phoneAwayCheck();
+  });
+  box.appendChild(phoneEl("summary", "", "Use your phone from anywhere (another city, mobile data)"));
+  box.appendChild(phoneEl("p", "hint", "Your phone reaches this PC over Tailscale: a private, encrypted network between your own devices. Nothing is opened on your router or to the internet. Free for personal use."));
+
+  const steps: [string, HTMLElement[]][] = [
+    ["Install Tailscale on this PC and sign in (Google is fine).", [phoneLink("Download for Windows", PHONE_LINKS.windows)]],
+    ["Install Tailscale on your phone and sign in with the same account. Keep it switched on.", [phoneLink("Android (Google Play)", PHONE_LINKS.android), phoneLink("iPhone (App Store)", PHONE_LINKS.iphone)]],
+    ["In the Tailscale admin, DNS page: turn on MagicDNS and HTTPS Certificates.", [phoneLink("Open DNS settings", PHONE_LINKS.dns)]],
+    ["Check and fix this PC: private HTTPS address, Tailscale connected before Windows sign-in, Zuvo starting with Windows.", []],
+    ["Pair the phone (button below) and pick the address marked \"anywhere\". It then works on Wi-Fi, mobile data, in any city.", []],
+  ];
+  const ol = phoneEl("ol", "phoneSteps");
+  steps.forEach(([text, links]) => {
+    const li = phoneEl("li");
+    li.appendChild(phoneEl("span", "", text));
+    if (links.length) {
+      const row = phoneEl("div", "phoneLinks");
+      links.forEach((l) => row.appendChild(l));
+      li.appendChild(row);
+    }
+    ol.appendChild(li);
+  });
+  box.appendChild(ol);
+
+  const check = phoneEl("div", "phoneAwayCheck");
+  if (phoneAwayBusy) check.appendChild(phoneEl("p", "hint", "Checking…"));
+  else if (phoneAway) {
+    const ul = phoneEl("ul", "phoneChecks");
+    for (const i of phoneAway.items) {
+      const li = phoneEl("li", i.ok ? "ok" : "bad");
+      li.appendChild(phoneEl("b", "", (i.ok ? "✓ " : "! ") + i.label));
+      if (!i.ok) li.appendChild(phoneEl("span", "hint", " " + i.fix));
+      ul.appendChild(li);
+    }
+    check.appendChild(ul);
+    if (phoneAway.ready) check.appendChild(phoneEl("p", "connNote good", `Ready. On the phone open ${phoneAway.address} (or pair with the "anywhere" address).`));
+  }
+  const row = phoneEl("div", "phoneLinks");
+  row.appendChild(phoneBtn("Check this PC", "ghost small", () => phoneAwayCheck(false), phoneAwayBusy));
+  if (phoneAway && phoneAway.items.some((i) => !i.ok && i.auto)) row.appendChild(phoneBtn("Fix it", "btn small", () => phoneAwayCheck(true), phoneAwayBusy));
+  check.appendChild(row);
+  box.appendChild(check);
+
+  const sec = phoneEl("details", "phoneSecurity");
+  sec.appendChild(phoneEl("summary", "", "How the connection is protected"));
+  const ul = phoneEl("ul", "phoneSecList");
+  [
+    "Encrypted all the way: away from home by Tailscale (WireGuard) plus HTTPS; on your Wi-Fi by HTTPS with this PC's own certificate. If HTTPS isn't running, Zuvo refuses plain http instead of sending anything readable.",
+    "Only your devices: the private address only answers devices signed in to your Tailscale account. No router ports are opened, and Zuvo checks that Tailscale Funnel (public sharing) is off.",
+    "Each phone has its own 256-bit key. The PC keeps only a hash of it. A key ends after 30 days unused or 180 days in all, and you can remove any phone here at once.",
+    "Pairing codes work once and only for 5 minutes. Wrong codes or keys lock that address out; every other phone is told when a new one is paired.",
+    "Requests are checked for the right address and origin (no DNS rebinding or other websites), size-limited and rate-limited.",
+    "A phone can't change settings, API keys, brains or money settings (like recording bank payments by itself). Risky actions still ask you first.",
+    "Keys on this PC (API keys, the HTTPS certificate key, the notification key) are encrypted to your Windows account. Notifications are end-to-end encrypted to your phone.",
+  ].forEach((t) => ul.appendChild(phoneEl("li", "", t)));
+  sec.appendChild(ul);
+  sec.appendChild(phoneEl("p", "hint", "Your part, so nobody else gets in:"));
+  const you = phoneEl("ul", "phoneSecList");
+  [
+    "Turn on 2-step verification on the account you sign in to Tailscale with: that account is the key to your private network.",
+    "Lost a phone? Remove it here and in Tailscale's Machines page.",
+    "Keep a screen lock on your phone.",
+  ].forEach((t) => you.appendChild(phoneEl("li", "", t)));
+  sec.appendChild(you);
+  const r2 = phoneEl("div", "phoneLinks");
+  r2.appendChild(phoneLink("Google 2-step verification", PHONE_LINKS.google2fa));
+  r2.appendChild(phoneLink("Tailscale machines", PHONE_LINKS.machines));
+  sec.appendChild(r2);
+  box.appendChild(sec);
+  return box;
+}
+
 function renderPhoneSettings() {
   const box = document.getElementById("phoneBody");
   if (!box) return;
@@ -254,6 +372,7 @@ function renderPhoneSettings() {
         }
       }
       nodes.push(where);
+      nodes.push(phoneGuide());
 
       // pairing
       if (phonePairing && phonePairing.trust_qr && phonePairing.trust_url) {

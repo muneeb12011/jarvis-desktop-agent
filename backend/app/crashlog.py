@@ -51,7 +51,9 @@ def write(kind: str, exc: BaseException | None = None, tb_text: str = "") -> Pat
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n{kind}\n\n{text}")
         DIR.mkdir(parents=True, exist_ok=True)
         path = DIR / f"backend-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{threading.get_ident() % 10000}.txt"
-        path.write_text(redact(body), encoding="utf-8")
+        from .privacy import scrub
+
+        path.write_text(scrub(redact(body)), encoding="utf-8")  # no keys, and no name, login, PC name or home folder
         _prune()
         return path
     except Exception:
@@ -91,14 +93,27 @@ def _sentry() -> None:
 
             for k in ("request", "user", "breadcrumbs"):
                 event.pop(k, None)
+            from .privacy import scrub as clean
+
+            event["server_name"] = "zuvo"  # never the computer's name
+            for k in ("contexts", "extra", "tags", "modules"):
+                event.pop(k, None)
             for ex in (event.get("exception") or {}).get("values", []):
-                ex["value"] = redact(str(ex.get("value", "")))
+                ex["value"] = clean(redact(str(ex.get("value", ""))))
                 for fr in (ex.get("stacktrace") or {}).get("frames", []):
                     fr.pop("vars", None)  # local variables can hold message text or keys
+                    for key in ("abs_path", "filename", "context_line"):
+                        if isinstance(fr.get(key), str):
+                            fr[key] = clean(fr[key])
+                    for key in ("pre_context", "post_context"):
+                        if isinstance(fr.get(key), list):
+                            fr[key] = [clean(x) for x in fr[key] if isinstance(x, str)]
+            if isinstance(event.get("message"), str):
+                event["message"] = clean(redact(event["message"]))
             return event
 
         sentry_sdk.init(dsn=dsn, release=f"zuvo@{version()}", send_default_pii=False, include_local_variables=False,
-                        traces_sample_rate=0.0, before_send=scrub)
+                        traces_sample_rate=0.0, before_send=scrub, server_name="zuvo", max_breadcrumbs=0)
         logger.info("Crash reports also go to your Sentry project")
     except Exception:
         logger.info("SENTRY_DSN is set but sentry-sdk isn't installed; crash reports stay on this PC")

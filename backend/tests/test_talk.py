@@ -233,14 +233,14 @@ def test_a_model_that_fails_mid_answer_does_not_start_a_second_answer():
 
 
 def test_talk_prompt_knows_who_it_is_talking_to(monkeypatch):
-    monkeypatch.setattr(config, "USER_NAME", "Muneeb")
+    monkeypatch.setattr(config, "USER_NAME", "Sam")
     monkeypatch.setattr(config, "USER_TITLE", "boss")
     monkeypatch.setattr(config, "USER_STACK", "Python, FastAPI, Electron", raising=False)
     from app import memory
 
     monkeypatch.setattr(memory, "get_facts", lambda limit=40: ["Runs a small agency"])
     prompt = talk.system_prompt()
-    assert "talking out loud with Muneeb" in prompt
+    assert "talking out loud with Sam" in prompt
     assert '"boss"' in prompt and "Python, FastAPI, Electron" in prompt and "Runs a small agency" in prompt
 
 
@@ -542,3 +542,125 @@ def test_urdu_noise_words_are_not_speech():
 
     assert voice._clean_heard("موسیقی") == "" and voice._clean_heard("شکریہ۔") == ""
     assert voice._clean_heard("فولڈر بنا دو") == "فولڈر بنا دو"
+
+
+# ------------------------------------------------------------------ answering early (talk_prefetch)
+
+
+def _collect():
+    events = []
+
+    async def emit(e):
+        events.append(e)
+
+    async def synth(text):
+        return b"mp3:" + text.encode()
+
+    return events, emit, synth
+
+
+def _wait_done(pf, secs=2.0):
+    import time as _t
+
+    end = _t.monotonic() + secs
+    while not pf.done and _t.monotonic() < end:
+        _t.sleep(0.01)
+
+
+def test_an_early_answer_is_used_when_the_final_words_match():
+    calls = []
+
+    def early(provider, system, messages, stop):
+        calls.append(messages[-1]["text"])
+        yield from ["Sure. ", "It's sunny."]
+
+    def late(provider, system, messages, stop):  # must not be asked again
+        calls.append("late")
+        yield "Wrong."
+
+    session = talk.TalkSession()
+    pf = talk.prefetch_start(FakeBrain(), session, "What's the weather today", streamer=early)
+    assert pf is not None
+    _wait_done(pf)
+    events, emit, synth = _collect()
+    asyncio.run(talk.run_turn(FakeBrain(), session, "what's the weather today?", emit, synth, late))
+    assert calls == ["What's the weather today"]
+    assert [e["text"] for e in events if e["type"] == "talk_chunk"] == ["Sure.", "It's sunny."]
+    assert talk._prefetch[0] is None
+
+
+def test_an_early_answer_for_different_words_is_thrown_away():
+    def early(provider, system, messages, stop):
+        yield "Old answer."
+
+    session = talk.TalkSession()
+    pf = talk.prefetch_start(FakeBrain(), session, "open my email", streamer=early)
+    _wait_done(pf)
+    events, emit, synth = _collect()
+    asyncio.run(talk.run_turn(FakeBrain(), session, "open my email and the calendar", emit, synth, fake_stream(["New answer."])))
+    assert [e["text"] for e in events if e["type"] == "talk_chunk"] == ["New answer."]
+    assert pf.stop.is_set()
+
+
+def test_an_early_answer_made_on_older_history_is_not_used():
+    def early(provider, system, messages, stop):
+        yield "Stale."
+
+    session = talk.TalkSession()
+    pf = talk.prefetch_start(FakeBrain(), session, "and then what", streamer=early)
+    _wait_done(pf)
+    session.remember("hi", "hello")  # a turn finished in between
+    assert talk.prefetch_take(session, "and then what") is None
+
+
+def test_a_failed_early_answer_falls_back_to_asking_normally():
+    def early(provider, system, messages, stop):
+        raise RuntimeError("busy")
+        yield  # pragma: no cover
+
+    session = talk.TalkSession()
+    pf = talk.prefetch_start(FakeBrain(), session, "tell me a joke", streamer=early)
+    _wait_done(pf)
+    events, emit, synth = _collect()
+    asyncio.run(talk.run_turn(FakeBrain(), session, "tell me a joke", emit, synth, fake_stream(["Here's one."])))
+    assert [e["text"] for e in events if e["type"] == "talk_chunk"] == ["Here's one."]
+
+
+def test_an_early_answer_still_streaming_is_followed_live():
+    import threading as _th
+
+    gate = _th.Event()
+
+    def early(provider, system, messages, stop):
+        yield "First part. "
+        gate.wait(2)
+        yield "Second part."
+
+    session = talk.TalkSession()
+    talk.prefetch_start(FakeBrain(), session, "explain the plan", streamer=early)
+    events, emit, synth = _collect()
+    _th.Timer(0.15, gate.set).start()
+    asyncio.run(talk.run_turn(FakeBrain(), session, "explain the plan", emit, synth, fake_stream(["no"])))
+    assert [e["text"] for e in events if e["type"] == "talk_chunk"] == ["First part.", "Second part."]
+
+
+def test_cancel_and_switch_off(monkeypatch):
+    def early(provider, system, messages, stop):
+        yield "x."
+
+    session = talk.TalkSession()
+    pf = talk.prefetch_start(FakeBrain(), session, "hello there", streamer=early)
+    talk.prefetch_cancel()
+    assert pf.stop.is_set() and talk._prefetch[0] is None
+    monkeypatch.setenv("JARVIS_TALK_PREFETCH", "0")
+    assert talk.prefetch_start(FakeBrain(), session, "hello there", streamer=early) is None
+    monkeypatch.delenv("JARVIS_TALK_PREFETCH")
+    assert talk.prefetch_start(FakeBrain(), session, "undo", streamer=early) is None  # undo goes to the agent
+
+
+def test_talk_prefetch_message_is_accepted_by_the_schema():
+    from app import schemas
+
+    m = schemas.parse_client_message({"type": "talk_prefetch", "text": "what time is it"})
+    assert isinstance(m, schemas.TalkPrefetchMessage)
+    assert schemas.parse_client_message({"type": "talk_prefetch"}).text == ""

@@ -1,0 +1,17 @@
+# Known-safe hits for tools/privacy_scan.py: glob<TAB>kind<TAB>text (text optional)
+# Never put a real name, e-mail or path here: this file is public.
+backend/app/devmode.py	email	n@app.get
+backend/tests/test_mailsense.py	email	jobs-noreply@linkedin.com
+backend/tests/test_typofix.py	email	ali@gmial.com
+backend/tests/test_webpush.py	email	pw@fcm.googleapis.com
+backend/tests/test_privacy.py	*
+# Author credit is kept on purpose (owner decision 2026-12-03): licences, app author, README credit, exe properties.
+LICENSE	identity
+installer/LICENSE.txt	identity
+LICENSE.txt	identity
+README.md	identity
+frontend/package.json	identity
+package.json	identity
+*.exe	exe CompanyName
+*.exe	exe LegalCopyright
+*.exe	identity in binary

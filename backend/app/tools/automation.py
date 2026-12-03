@@ -24,16 +24,37 @@ from . import ToolResult, tool
     "Delegate a long task to run in the background while the user keeps talking to you: research, "
     "comparisons, summarising many pages/files, writing reports, organising folders. Use when the user says "
     "'in the background', 'while I...', 'take your time', or the task clearly needs many steps without the "
-    "screen. Background jobs can't use the mouse/keyboard.",
+    "screen. Background jobs can't use the mouse/keyboard. It survives a restart of Zuvo: it carries on from "
+    "where it stopped, and never repeats a send, payment or delete it already did. Set priority (0 urgent .. 3 "
+    "low) and start_in_minutes only when the user asked for them ('later', 'in an hour', 'not urgent').",
     {
         "task": {"type": "string", "description": "Complete, self-contained instructions"},
         "title": {"type": "string", "description": "3-6 word label shown in the HUD"},
+        "priority": {"type": "integer", "description": "0 urgent, 1 normal (default), 2 later, 3 low"},
+        "start_in_minutes": {"type": "integer", "description": "Wait this long before starting (0 = now)"},
     },
     ["task"],
     category="jobs",
 )
-def start_background_job(task: str, title: str = "") -> ToolResult:
-    return ToolResult("Starting background job.", ui={"type": "start_job", "task": task, "title": title})
+def start_background_job(task: str, title: str = "", priority: int = 1, start_in_minutes: int = 0) -> ToolResult:
+    try:
+        priority = max(0, min(3, int(priority)))
+        delay = max(0, min(7 * 24 * 60, int(start_in_minutes or 0)))
+    except (TypeError, ValueError):
+        priority, delay = 1, 0
+    run_at = time.time() + delay * 60 if delay else 0.0
+    return ToolResult("Starting background job." if not delay else f"Scheduling the job in {delay} min.",
+                      ui={"type": "start_job", "task": task, "title": title, "priority": priority, "run_at": run_at})
+
+
+@tool(
+    "stop_all_jobs",
+    "Emergency stop for background jobs: cancel every running, queued and scheduled job at once. Use only when "
+    "the user says stop all / stop everything in the background.",
+    category="jobs",
+)
+def stop_all_jobs() -> ToolResult:
+    return ToolResult("Stopping every background job.", ui={"type": "stop_all_jobs"})
 
 
 def _job_state(j: dict) -> str:
@@ -399,3 +420,62 @@ def undo_last_request() -> str:
 def undo_history() -> str:
     items = undo.recent(15)
     return "\n".join(undo.describe(e) for e in items) or "No changes recorded yet."
+
+
+# ------------------------------------------------------------------ your data (DATA-CARE.md)
+
+
+@tool("backup_now", "Back up the user's Zuvo data now (memories, diary, history, jobs, skills, rules, business "
+      "settings; never keys or passwords). Zuvo also makes one a day by itself.", category="data")
+def backup_now() -> str:
+    from .. import datacare
+
+    r = datacare.backup()
+    skipped = f" Skipped (damaged or locked): {', '.join(r['skipped'])}." if r["skipped"] else ""
+    return f"Backed up {r['stores']} databases and {r['files']} files to {r['path']} ({r['size'] // 1024} KB).{skipped}"
+
+
+@tool("list_backups", "List the user's Zuvo backups, newest first.", category="data")
+def list_backups() -> str:
+    from .. import datacare
+
+    items = datacare.list_backups()
+    if not items:
+        return "No backups yet."
+    return "\n".join(f"- {b['name']} ({time.strftime('%a %d %b %H:%M', time.localtime(b['made']))}, "
+                     f"{b['size'] // 1024} KB)" for b in items[:15])
+
+
+def _confirm_restore(args: dict):
+    from ..autonomy import HardConfirm
+
+    return HardConfirm(f"Restore Zuvo's data from {args.get('name', '')}? Memories, history and settings go back to "
+                       "that day when Zuvo restarts (what is there now is backed up first).")
+
+
+@tool("restore_backup", "Restore the user's Zuvo data from one backup (by its name from list_backups). It happens at "
+      "the next start, and what is there now is backed up first. Only when the user asks for it.",
+      {"name": {"type": "string"}}, ["name"], category="data", confirm=_confirm_restore, mutates=True)
+def restore_backup(name: str) -> str:
+    from .. import datacare
+
+    return datacare.request_restore(name)
+
+
+@tool("export_my_data", "Make a zip of everything Zuvo keeps about the user ('download my data'), with a README. "
+      "Keys and passwords are never in it.", category="data")
+def export_my_data() -> str:
+    from .. import datacare
+
+    r = datacare.export_data()
+    return f"Saved your data to {r['path']} ({r['size'] // 1024} KB, {r['stores']} databases, {r['files']} files)."
+
+
+@tool("make_support_report", "Make a support report zip that is safe to share when asking for help: version, "
+      "platform, checks and recent logs, with personal details scrubbed and no databases. Nothing is uploaded.",
+      category="data")
+def make_support_report() -> str:
+    from .. import datacare
+
+    r = datacare.support_report()
+    return f"Support report saved to {r['path']} ({r['size'] // 1024} KB). Personal details are scrubbed; nothing was sent."

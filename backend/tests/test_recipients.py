@@ -20,7 +20,7 @@ def nodes(header="Sara Khan", prior=0, other_header=None):
            ("Text", "Technical Recruiter at Systems Ltd", (1010, 335, 1350, 355))]
     for i in range(prior):
         out.append(("ListItem", "", (1005, 380 + i * 60, 1395, 430 + i * 60)))
-        out.append(("Text", "Muneeb Rehman", (1010, 385 + i * 60, 1150, 400 + i * 60)))
+        out.append(("Text", "Sam Carter", (1010, 385 + i * 60, 1150, 400 + i * 60)))
     if other_header:
         out.append(("Heading", other_header, (560, 300, 760, 330)))
     return out

@@ -5,6 +5,8 @@
  *   %APPDATA%\Jarvis\             memory, logs, keys (.env), plugins, integrations (survives updates)
  *   <install dir>\resources\backend   the backend code shipped in the installer
  *
+ * macOS and Linux use the folders listed above paths() and bootstrap.sh instead.
+ *
  * First launch shows a small window while bootstrap.ps1 downloads a private Python and Zuvo's
  * packages; after an update it re-runs only if the requirements changed.
  */
@@ -14,6 +16,7 @@ import { ChildProcess, spawn, spawnSync } from "child_process";
 import * as crypto from "crypto";
 import * as dotenv from "dotenv";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { buildSetupPage } from "./setup-page";
 
@@ -28,17 +31,38 @@ export interface Runtime {
 
 let backend: ChildProcess | null = null;
 
+const IS_WIN = process.platform === "win32";
+
+/**
+ * Where things live on each system:
+ *   Windows  %APPDATA%\Jarvis (data)                      %LOCALAPPDATA%\Jarvis (Python, venv, uv)
+ *   macOS    ~/Library/Application Support/Jarvis (data)  ~/Library/Application Support/Jarvis-runtime
+ *   Linux    ~/.config/Jarvis (data)                      ~/.local/share/Jarvis (or $XDG_DATA_HOME/Jarvis)
+ */
 function paths() {
-  const appData = process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
-  const local = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Local");
   const backendDir = path.join(process.resourcesPath, "backend");
-  const runtimeDir = path.join(local, "Jarvis");
+  if (IS_WIN) {
+    const appData = process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
+    const local = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Local");
+    const runtimeDir = path.join(local, "Jarvis");
+    return {
+      backendDir,
+      dataDir: path.join(appData, "Jarvis"),
+      runtimeDir,
+      python: path.join(runtimeDir, "venv", "Scripts", "python.exe"),
+      bootstrap: path.join(process.resourcesPath, "bootstrap.ps1"),
+    };
+  }
+  const home = os.homedir();
+  const runtimeDir = process.platform === "darwin"
+    ? path.join(home, "Library", "Application Support", "Jarvis-runtime")
+    : path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "Jarvis");
   return {
     backendDir,
-    dataDir: path.join(appData, "Jarvis"),
+    dataDir: path.join(app.getPath("appData"), "Jarvis"),
     runtimeDir,
-    python: path.join(runtimeDir, "venv", "Scripts", "python.exe"),
-    bootstrap: path.join(process.resourcesPath, "bootstrap.ps1"),
+    python: path.join(runtimeDir, "venv", "bin", "python"),
+    bootstrap: path.join(process.resourcesPath, "bootstrap.sh"),
   };
 }
 
@@ -95,12 +119,11 @@ function runBootstrap(p: ReturnType<typeof paths>, stamp: string): Promise<boole
   log.write(`\n=== bootstrap ${new Date().toISOString()} ===\n`);
 
   return new Promise((resolve) => {
-    const ps = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", p.bootstrap,
-        "-Backend", p.backendDir, "-Runtime", p.runtimeDir, "-Stamp", stamp],
-      { windowsHide: true },
-    );
+    const args = ["-Backend", p.backendDir, "-Runtime", p.runtimeDir, "-Stamp", stamp];
+    // bootstrap.sh runs through bash, so it works even if packaging dropped its executable bit.
+    const ps = IS_WIN
+      ? spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", p.bootstrap, ...args], { windowsHide: true })
+      : spawn("/bin/bash", [p.bootstrap, ...args], { windowsHide: true });
     let failed = "";
     let buf = "";
     const onData = (chunk: Buffer) => {

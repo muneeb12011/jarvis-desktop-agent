@@ -12,7 +12,7 @@ import webbrowser
 
 import requests
 
-from .. import config
+from .. import config, sense
 from . import tool
 
 _UA = {
@@ -49,10 +49,14 @@ def web_search(query: str, max_results: int = 6) -> str:
             href = q.get("uddg", [href])[0]
         if "duckduckgo.com/y.js" in href:  # ads
             continue
-        results.append(f"- {_clean(title)}\n  {href}\n  {_clean(snippet or '')}")
+        note = sense.result_note(href, _clean(title), _clean(snippet or ""))
+        results.append(f"- {_clean(title)}\n  {href}\n  {_clean(snippet or '')}" + (f"\n{note}" if note else ""))
         if len(results) >= max(1, min(max_results, 10)):
             break
-    return "\n".join(results) or f"No results for '{query}'."
+    if not results:
+        return f"No results for '{query}'."
+    return "\n".join(results) + ("\n(Check important claims in two or more independent sources before stating them as "
+                                  "fact; say when something rests on one source.)")
 
 
 @tool(

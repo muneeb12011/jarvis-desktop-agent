@@ -467,6 +467,22 @@ def client_ip(scope_client, headers: dict[str, str]) -> str:
     return peer
 
 
+def _plain_network(peer: str) -> bool:
+    """A phone on the Wi-Fi or another network, where plain http could be read. Not this PC itself (tailscale serve
+    hands requests over on 127.0.0.1 after HTTPS) and not a Tailscale address (100.64.0.0/10), whose traffic
+    WireGuard already encrypts end to end."""
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return not ip.is_loopback and ip not in ipaddress.ip_network("100.64.0.0/10")
+
+
+def _allow_plain_http() -> bool:
+    """JARVIS_MOBILE_ALLOW_HTTP=1: accept plain http on the Wi-Fi anyway (not recommended)."""
+    return os.environ.get("JARVIS_MOBILE_ALLOW_HTTP", "").strip().lower() in ("1", "on", "true", "yes")
+
+
 def _csp(host: str) -> str:
     sock = f"ws://{host} wss://{host}" if host else ""
     return (
@@ -514,6 +530,13 @@ class GatewayGuard:
                 await send({"type": "http.response.body", "body": b""})
                 return
             return await _refuse(kind, send, 403, b"Use the secure (https) address shown on the PC.")
+        if (scope.get("scheme") in ("http", "ws") and not GATEWAY.tls_running and _plain_network(peer)
+                and not _allow_plain_http()):
+            # HTTPS on the Wi-Fi isn't running (see Settings > Phone): plain http there would let anyone on the same
+            # Wi-Fi read the phone's key and everything it sees. Tailscale addresses are encrypted by WireGuard.
+            logger.warning("Phone port: refused plain http from %s (HTTPS on Wi-Fi is off).", peer)
+            return await _refuse(kind, send, 403, b"The secure link isn't running on the PC, so Zuvo won't talk over "
+                                 b"plain http. Use the Tailscale address, or fix HTTPS in Zuvo > Settings > Phone.")
         ip = client_ip(scope.get("client"), headers)
         scope.setdefault("state", {})["phone_ip"] = ip
         if (path.startswith("/api/") or path == "/ws") and LOCKOUT.blocked(ip):
@@ -1374,6 +1397,10 @@ async def handle(client: PhoneClient, dev: dict, msg: dict) -> None:
         from . import intel_api
 
         await client.send_json(await asyncio.to_thread(intel_api.phone, msg, f"Phone ({client.name})"))
+    elif kind == "office":  # the Home screen: PC status, today, money, WhatsApp drafts, autopilot (PHONE-AWAY.md)
+        from . import phone_extra
+
+        await client.send_json(await asyncio.to_thread(phone_extra.phone, msg, f"Phone ({client.name})"))
 
 
 async def acknowledge_urgent(uid: str, dev: dict) -> bool:
@@ -1615,9 +1642,17 @@ async def startup() -> None:
     """Called from the backend's lifespan."""
     if mobile_enabled():
         await GATEWAY.start()
+    with contextlib.suppress(Exception):  # "Your PC is on" / "woke up" to the phones (PHONE-AWAY.md)
+        from . import phone_extra
+
+        phone_extra.start()
 
 
 async def shutdown() -> None:
+    with contextlib.suppress(Exception):
+        from . import phone_extra
+
+        await asyncio.to_thread(phone_extra.stopping)
     await GATEWAY.stop()
 
 
@@ -1927,3 +1962,22 @@ async def admin_tailscale(x_jarvis_token: str | None = Header(default=None)) -> 
         await GATEWAY.start()
     ok, message = await asyncio.to_thread(enable_tailscale_https)
     return {"ok": ok, "message": message, "status": await asyncio.to_thread(status)}
+
+
+@admin_router.get("/away")
+async def admin_away(x_jarvis_token: str | None = Header(default=None)) -> dict:
+    """Settings > Phone: what's ready for using the phone from anywhere (PHONE-AWAY.md)."""
+    _admin(x_jarvis_token)
+    from . import phone_extra
+
+    return await asyncio.to_thread(phone_extra.away_check)
+
+
+@admin_router.post("/away/fix")
+async def admin_away_fix(x_jarvis_token: str | None = Header(default=None)) -> dict:
+    _admin(x_jarvis_token)
+    from . import phone_extra
+
+    if config.MOBILE_BIND != "local" and not GATEWAY.running:
+        await GATEWAY.start()
+    return await asyncio.to_thread(phone_extra.away_fix)

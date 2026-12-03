@@ -9,7 +9,7 @@ tell me which numbers passed and which didn't (a screenshot of the Trace view he
    **Expect:** it starts as fast as before. `start-jarvis.bat` rebuilds the HUD, so the new Trace view is included.
 2. Open `backend\logs\hud.log`.
    **Expect:** no TypeScript errors.
-3. Run the tests: open a terminal in `D:\transfer\screen-agent\backend` and run
+3. Run the tests: open a terminal in `<Zuvo folder>\backend` and run
    `venv\Scripts\python -m pytest -q tests\test_tracing.py tests\test_contract.py`
    **Expect:** `58 passed` (the cloud copy got 58 passed, 0 failed). Then the full suite,
    `venv\Scripts\python -m pytest -q`. **Expect:** the cloud copy got 1095 passed, 5 skipped. Your PC may skip or

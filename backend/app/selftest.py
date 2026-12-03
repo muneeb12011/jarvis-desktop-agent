@@ -76,13 +76,16 @@ def check_whisper() -> None:
 
 
 def check_brain() -> None:
+    """Test every brain that has a key (not only Gemini), with a real call."""
     from . import config, onboarding
 
-    if not config.GEMINI_API_KEY:
-        _line(None, "Gemini key", "not set (run the setup wizard)")
+    keyed = [spec for spec in onboarding.PROVIDERS if spec["key_attr"] and getattr(config, spec["key_attr"], "")]
+    if not keyed:
+        _line(None, "AI key", "none saved (run the setup wizard, or Settings > Brain)")
         return
-    ok, msg = onboarding.test_gemini_key(config.GEMINI_API_KEY)
-    _line(ok, "Gemini key", msg)
+    for spec in keyed:
+        res = onboarding.check_provider(spec["id"], getattr(config, spec["key_attr"], ""))
+        _line(res["ok"], f"{spec['label']} key", res["message"])
 
 
 def check_security() -> None:

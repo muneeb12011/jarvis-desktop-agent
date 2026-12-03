@@ -1,0 +1,74 @@
+# Builds Zuvo's installers for Windows, macOS and Linux on GitHub's own machines.
+# Runs when you push a version tag (v4.0.0-beta.3 ...), push the branch "build-installers", or press
+# "Run workflow" on the Actions tab.
+# The installers are kept as build files on the run's page (Artifacts), for 30 days. It never publishes a
+# release: you download them and attach them to the release yourself.
+#
+# macOS and Linux are experimental: the Mac app is unsigned (first open: right-click > Open), and neither has
+# been tested on a real desktop yet. See PLATFORM.md.
+#
+# Privacy: every build runs the privacy gate (frontend/privacy-gate.js). Put your private words (name etc.) in a
+# repository secret named ZUVO_PRIVACY_TERMS, comma separated, so the gate checks for them here too.
+
+name: Installers
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["build-installers"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            flag: --win
+            files: |
+              frontend/release/*.exe
+              frontend/release/*.blockmap
+              frontend/release/latest.yml
+          - os: macos-latest
+            flag: --mac
+            files: |
+              frontend/release/*.dmg
+              frontend/release/*.blockmap
+              frontend/release/latest-mac.yml
+          - os: ubuntu-latest
+            flag: --linux
+            files: |
+              frontend/release/*.AppImage
+              frontend/release/latest-linux.yml
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        working-directory: frontend
+        run: npm install --no-audit --no-fund
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+      - name: Package
+        working-directory: frontend
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          ZUVO_PRIVACY_TERMS: ${{ secrets.ZUVO_PRIVACY_TERMS }}
+        run: npx electron-builder ${{ matrix.flag }} --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zuvo-${{ runner.os }}
+          path: ${{ matrix.files }}
+          retention-days: 30
+          if-no-files-found: error

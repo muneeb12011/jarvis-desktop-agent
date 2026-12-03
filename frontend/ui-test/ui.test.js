@@ -31,6 +31,7 @@ const dom = new JSDOM(fs.readFileSync(path.join(DIST, "index.html"), "utf8"), {
       openExternal: (u) => opened.push(u), onLayout: (cb) => { layoutCb = cb; }, onListen: noop, onStop: noop, onTextAction: noop,
     };
     w.WebSocket = FakeWS;
+    Object.defineProperty(w.navigator, "hardwareConcurrency", { value: 8, configurable: true }); // a normal PC; low-end pacing is checked separately
     w.fetch = async () => ({ ok: false, json: async () => ({}), blob: async () => new Blob() });
     w.__draws = 0; w.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: (t, k) => (k === "canvas" ? {} : k === "clearRect" ? () => { w.__draws++; } : k === "createRadialGradient" || k === "createLinearGradient" ? () => ({ addColorStop: noop }) : noop), set: () => true });
     w.matchMedia = () => ({ matches: false, addEventListener: noop, addListener: noop });
@@ -337,7 +338,7 @@ const brainsStatus = [
   await wait(150);
   check("the Talk tab opens the one-on-one section", d.body.classList.contains("talk-on") && !talkPanel.hidden && d.body.dataset.section === "talk" && d.getElementById("modeTalk").getAttribute("aria-pressed") === "true", d.body.className + " / " + d.getElementById("stream").textContent.slice(-120));
   check("the face is drawing while Talk is open", w.eval("talkUi.raf") !== 0);
-  check("the one-on-one character has a name", /Nova/.test(d.getElementById("talkName")?.textContent || ""), d.getElementById("talkName")?.textContent);
+  check("the one-on-one character has a name", /Zuvo/.test(d.getElementById("talkName")?.textContent || ""), d.getElementById("talkName")?.textContent);
   check("the name plate says what he is doing", /listening/.test(d.querySelector("#talkName span")?.textContent || ""), d.querySelector("#talkName span")?.textContent);
   check("the words and buttons sit in one dock under him", !!d.querySelector("#talkDock #talkCaption") && !!d.querySelector("#talkDock #talkControls"));
   check("English and Urdu are two separate choices, with no mixed option", !!d.getElementById("talkLangEn") && !!d.getElementById("talkLangUr") && !/\+/.test(d.getElementById("talkLang").textContent), d.getElementById("talkLang").textContent);

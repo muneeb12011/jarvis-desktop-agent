@@ -15,6 +15,7 @@ interface TalkChunk {
   audio: string | null; // base64 mp3, or null when the voice failed (the system voice reads the text)
   blob?: Blob; // a ready-made sound (a thinking "hmm"), played as is and never shown as text
   stream?: TalkStream; // a sentence whose audio is still arriving, played while it arrives
+  emotion?: string; // how the sentence feels (backend talk.emotion): happy, warm, amused, concerned, surprised, curious
 }
 
 /** One sentence's audio, arriving in pieces (talk_chunk with the first, then talk_audio until final). */
@@ -25,6 +26,17 @@ interface TalkStream {
 }
 
 type TalkMood = "idle" | "listening" | "thinking" | "speaking";
+
+const TALK_FACE: "person" | "nova" = (() => {
+  try {
+    // Nova (the glowing face) is the default again: people preferred it to the drawn person. The person stays as
+    // an option: localStorage "jarvis.talk.face" = "person".
+    return localStorage.getItem("jarvis.talk.face") === "person" ? "person" : "nova";
+  } catch {
+    return "nova";
+  }
+})();
+const TALK_NAME = "Zuvo";
 
 const talkUi = {
   on: false,
@@ -44,6 +56,13 @@ const talkUi = {
   smile: 0.25,
   concern: 0,
   concernUntil: 0,
+  emotion: "neutral",
+  surprise: 0,
+  joy: 0, // extra smile from what is being said
+  nodT: -1, // a listening nod in progress, 0..1
+  loudAt: 0, // the last moment you were clearly talking
+  heardSome: false, // you said something since the last nod
+  emph: 0,
   pointer: { x: 0.5, y: 0.5, at: 0 },
   heardAt: 0, // when you stopped talking, for the response-time readout
   firstSound: true, // the next real audio is the first of this reply
@@ -189,9 +208,9 @@ function talkHandle(m: any): boolean {
       if (m.stream && m.audio) {
         const st: TalkStream = { parts: [talkBytes(m.audio)], final: false, wake: null };
         talkUi.streams.set(Number(m.seq), st);
-        talkUi.queue.push({ text: String(m.text ?? ""), audio: null, stream: st });
+        talkUi.queue.push({ text: String(m.text ?? ""), audio: null, stream: st, emotion: String(m.emotion ?? "") });
       } else {
-        talkUi.queue.push({ text: String(m.text ?? ""), audio: m.audio ?? null });
+        talkUi.queue.push({ text: String(m.text ?? ""), audio: m.audio ?? null, emotion: String(m.emotion ?? "") });
       }
       talkUi.wake?.();
       if (!talkUi.pumping) void talkPump();
@@ -320,6 +339,13 @@ async function talkPlayStream(st: TalkStream, gen: number): Promise<void> {
 }
 
 /** Play chunks in order as they arrive, waiting for the next one while the model is still writing. */
+/** The face follows the feeling of the sentence being spoken: a smile, a frown of concern, raised brows. */
+function talkFeel(emotion: string) {
+  talkUi.emotion = emotion;
+  if (emotion === "concerned") talkUi.concernUntil = performance.now() + 3500;
+  if (emotion === "surprised") talkUi.surprise = 1;
+}
+
 async function talkPump() {
   talkUi.pumping = true;
   const gen = talkUi.gen;
@@ -346,6 +372,7 @@ async function talkPump() {
       continue;
     }
     talkUi.said = chunk.text;
+    talkFeel(chunk.emotion || "neutral");
     const cap = talkEl("talkCaption");
     if (cap) cap.textContent = chunk.text;
     talkShowLatency();
@@ -440,20 +467,48 @@ function talkDraw(now: number) {
       talkUi.blinkAt = Math.random() < 0.15 ? t + 0.18 : t + 2.2 + Math.random() * 4;
     }
   }
-  const smileTarget = mood === "speaking" ? 0.25 + 0.25 * talkUi.mouth : mood === "listening" ? 0.4 : mood === "thinking" ? 0.05 : 0.25;
+  const feel = mood === "speaking" ? talkUi.emotion : "neutral";
+  const joyTarget = feel === "happy" || feel === "amused" ? 0.45 : feel === "warm" ? 0.25 : feel === "concerned" ? -0.2 : 0;
+  talkUi.joy += (joyTarget - talkUi.joy) * ease(0.08);
+  talkUi.surprise += (0 - talkUi.surprise) * ease(0.04);
+  const smileTarget = (mood === "speaking" ? 0.25 + 0.25 * talkUi.mouth : mood === "listening" ? 0.4 : mood === "thinking" ? 0.05 : 0.25) + talkUi.joy;
+  // Listening like a person: when you pause after saying something, a small nod ("mm-hm").
+  const mic = levels.mic || 0;
+  if (mood === "listening") {
+    if (mic > 0.22) { talkUi.loudAt = t; talkUi.heardSome = true; }
+    else if (talkUi.heardSome && t - talkUi.loudAt > 0.45 && t - talkUi.loudAt < 1.2 && talkUi.nodT < 0) {
+      talkUi.nodT = 0;
+      talkUi.heardSome = false;
+    }
+  } else talkUi.heardSome = false;
+  if (talkUi.nodT >= 0) {
+    talkUi.nodT += dt / 0.7;
+    if (talkUi.nodT >= 1) talkUi.nodT = -1;
+  }
+  // Emphasis: a loud moment in his own voice moves the head and hand a little more.
+  talkUi.emph += ((mood === "speaking" && talkUi.mouth > 0.7 ? 1 : 0) - talkUi.emph) * ease(0.2);
   talkUi.smile += (smileTarget - talkUi.smile) * ease(0.08);
   talkUi.concern += ((performance.now() < talkUi.concernUntil ? 1 : 0) - talkUi.concern) * ease(0.12);
-  novaDraw(canvas, t, {
+  const pose = {
     mood,
     mouth: talkUi.mouth,
     tone: levels.tone,
-    smile: Math.max(0, talkUi.smile - talkUi.concern * 0.3),
+    smile: Math.max(0, Math.min(1, talkUi.smile - talkUi.concern * 0.3)),
     concern: talkUi.concern,
     lookX: L.x,
     lookY: L.y,
     lid,
     ear: levels.mic,
-  });
+    surprise: talkUi.surprise,
+    nod: talkUi.nodT >= 0 ? talkUi.nodT : 0,
+    emph: talkUi.emph,
+  };
+  // Nova, the glowing face, is the default (people preferred it); the drawn person (stage.ts) stays as an option (localStorage jarvis.talk.face=person).
+  if (TALK_FACE === "nova") novaDraw(canvas, t, pose);
+  else {
+    novaFit(canvas);
+    stageDrawPerson(canvas, t, pose, novaView);
+  }
 }
 
 /** His name, shown above what he is saying. */
@@ -467,7 +522,7 @@ function talkEnsureName() {
   dock.id = "talkDock";
   const name = document.createElement("p");
   name.id = "talkName";
-  name.innerHTML = `<b>${NOVA_NAME}</b><span></span>`;
+  name.innerHTML = `<b>${TALK_FACE === "nova" ? NOVA_NAME : TALK_NAME}</b><span></span>`;
   const heard = document.createElement("p");
   heard.id = "talkHeard";
   heard.dir = "auto";
@@ -528,14 +583,15 @@ talkEl("talkStop")?.addEventListener("click", () => {
 //   3. A thinking sound. If the first words are not ready quickly, he says "hmm" like a person would, instead
 //      of leaving dead air. It can be switched off with the button under him.
 
-const TALK_SPECULATE_MS = 240; // pause length that starts an early transcription
-const TALK_END_SHORT = 420; // pause that ends a turn that sounds finished
+const TALK_SPECULATE_MS = 200; // pause length that starts an early transcription
+const TALK_END_SHORT = 320; // pause that ends a turn that sounds finished
 const TALK_END_DEFAULT = 640; // pause that ends a turn when we can't tell yet
 const TALK_END_LONG = 1250; // pause allowed when you sound mid-thought
 const TALK_TRAILING = /(?:\b(?:and|but|or|so|because|cause|then|the|a|an|to|of|for|with|that|which|if|like|um+|uh+|er+|hmm+|aur|lekin|ke|ki|ka|ko|mein|se|toh|phir)|[,\-–—]|\.\.\.|…)\s*$/i;
 
 const talkEar = {
   spec: null as null | { chunks: Float32Array[]; abort: AbortController; result: Promise<string>; text: string | null },
+  prefetched: false, // an early answer was asked for from the current early transcript
 };
 
 function talkSttUrl(): string {
@@ -556,6 +612,8 @@ async function talkSttRequest(wav: Blob, signal?: AbortSignal): Promise<string> 
 function talkDropSpeculation() {
   talkEar.spec?.abort.abort();
   talkEar.spec = null;
+  if (talkEar.prefetched) send({ type: "talk_prefetch", text: "" }); // you carried on: drop the early answer
+  talkEar.prefetched = false;
 }
 
 /** Called by the microphone loop on every frame while you are speaking in Talk mode. */
@@ -567,8 +625,16 @@ function talkWatchSilence(chunks: Float32Array[], silenceMs: number, rate: numbe
     const abort = new AbortController();
     const entry = { chunks, abort, text: null as string | null, result: Promise.resolve("") };
     entry.result = talkSttRequest(encodeWav(chunks.slice(), rate), abort.signal);
-    entry.result.then((t) => { entry.text = t; }).catch(() => { /* reported when it is used */ });
+    entry.result.then((t) => {
+      entry.text = t;
+      // It sounds finished: let him start answering now, while we wait to be sure you've stopped. The backend
+      // uses that answer only if your final words are exactly these.
+      if (talkEar.spec === entry && t && !TALK_TRAILING.test(t) && t.split(/\s+/).length >= 2) {
+        talkEar.prefetched = !!send({ type: "talk_prefetch", text: t });
+      }
+    }).catch(() => { /* reported when it is used */ });
     talkEar.spec = entry;
+    talkEar.prefetched = false;
   }
 }
 
@@ -585,6 +651,7 @@ function talkTakeEarly(chunks: Float32Array[]): Promise<string> | null {
   talkUi.heardAt = performance.now();
   const spec = talkEar.spec;
   talkEar.spec = null;
+  talkEar.prefetched = false;
   if (spec && spec.chunks === chunks) return spec.result;
   spec?.abort.abort();
   return null;
@@ -593,7 +660,7 @@ function talkTakeEarly(chunks: Float32Array[]): Promise<string> | null {
 // ------------------------------------------------------------------ thinking sounds
 
 const TALK_FILLER_WORDS = ["Hmm.", "Mm.", "Hmm, okay."];
-const TALK_FILLER_AFTER_MS = 750;
+const TALK_FILLER_AFTER_MS = 600;
 
 async function talkLoadFillers() {
   if (talkUi.fillers.length || !talkUi.fillersOn) return;

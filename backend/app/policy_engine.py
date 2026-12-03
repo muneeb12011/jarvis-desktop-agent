@@ -262,6 +262,7 @@ SAFETY_FILES = frozenset({
     "comms_watch.py", "correlate.py", "chrome.py", "standing_prefs.py", "standing_prefs.json",
     "intel_alerts.json", "constraints.py", "active_rules.json", "experience.json", "echo.py", "screen.py",
     "audit.key", "audit_log.jsonl", "calibration.json", "sent_keys.json", "replay.db", "resilience.json",
+    "appdrive.py", "contacts.py", "intake.py", "playbooks.py", "router.py", "remote_hook.py",
 })
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 _READ_ONLY_TOOLS = ("read_file", "list_dir", "code_read", "code_search", "code_map", "find_files", "search_files")

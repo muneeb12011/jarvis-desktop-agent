@@ -1,6 +1,6 @@
 /* Zuvo phone app service worker: offline shell, push notifications, and approve/deny straight from a
    notification (Android shows the buttons; on iPhone a tap opens the app at the approval). */
-const SHELL = "jarvis-shell-v3";
+const SHELL = "jarvis-shell-v6";
 const FILES = ["/", "/app.js", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/favicon.png"];
 
 self.addEventListener("install", (e) => {
@@ -63,7 +63,8 @@ self.addEventListener("push", (e) => {
     data: m,
     actions: isConfirm
       ? [{ action: "approve", title: "Approve" }, { action: "deny", title: "Deny" }]
-      : isUrgent ? [{ action: "ack", title: "I'm on it" }] : [],
+      : isUrgent ? [{ action: "ack", title: "I'm on it" }, { action: "reply", title: "Reply" }]
+      : m.kind === "question" || m.kind === "alert" ? [{ action: "reply", title: "Reply" }] : [],
   };
   e.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((wins) => {
@@ -113,11 +114,13 @@ self.addEventListener("notificationclick", (e) => {
     );
     return;
   }
-  const target = m.kind === "confirm" || m.kind === "question" || m.kind === "done" ? "/?tab=chat" : m.kind === "reminder" ? "/?tab=tasks" : "/";
+  // "Reply" (and a tap on a question, alert or finished task) opens the chat with the box ready to type in.
+  const chat = e.action === "reply" || ["confirm", "question", "done", "alert"].includes(m.kind);
+  const target = chat ? "/?tab=chat" + (e.action === "reply" ? "&reply=1" : "") : m.kind === "reminder" ? "/?tab=tasks" : "/";
   e.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((wins) => {
       const win = wins[0];
-      if (win) { win.postMessage({ type: "open", message: m }); return win.focus(); }
+      if (win) { win.postMessage({ type: "open", message: m, reply: e.action === "reply" }); return win.focus(); }
       return self.clients.openWindow(target);
     })
   );

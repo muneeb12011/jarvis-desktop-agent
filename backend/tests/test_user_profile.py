@@ -46,7 +46,7 @@ def test_profile_reaches_config_for_talk():
 
 
 def test_agent_prompt_uses_the_profile(monkeypatch):
-    monkeypatch.setattr(config, "USER_NAME", "Muneeb")
+    monkeypatch.setattr(config, "USER_NAME", "Sam")
     monkeypatch.setattr(config, "USER_TITLE", "boss")
     user_profile.update(
         {"role": "Founder of a web agency", "work": "Getting clients for the agency", "stack": ["Next.js", "Figma"]}

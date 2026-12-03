@@ -15,7 +15,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import config
+from . import config, dbheal
 
 DB_PATH: Path = config.MEMORY_DB_PATH
 
@@ -80,7 +80,7 @@ def _fts_available(conn: sqlite3.Connection) -> bool:
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = dbheal.connect(DB_PATH, timeout=10)
     for stmt in _SCHEMA:
         conn.execute(stmt)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(reminders)")}
