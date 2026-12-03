@@ -28,7 +28,7 @@
 
 ---
 
-> **Zuvo 4.0 is in public beta.** It works, it is tested (1,700+ automated tests), and it is still being proven on more PCs. Expect rough edges and [report them](https://github.com/muneeb12011/zuvo/issues).
+> **Zuvo 4.0 is in public beta (latest: 4.0.0-beta.2).** It works, it is tested (1,700+ automated tests), and it is still being proven on more PCs. Windows is the main platform. Experimental macOS and Linux builds are new in beta.2 and haven't been tested on real machines yet. Expect rough edges and [report them](https://github.com/muneeb12011/zuvo/issues).
 
 Most assistants answer questions. **Zuvo finishes the job.** It is a voice-first agent that sees your screen,
 drives the mouse and keyboard, works in Chrome, reads and writes your email, runs code, and reports back, in
@@ -206,19 +206,50 @@ An agent that can use your computer needs limits it can't talk its way out of.
 
 ---
 
+## What's new in 4.0.0-beta.2
+
+- **AI keys work on new PCs.** A key typed in Settings or in first-run setup is used straight away, with no
+  switch to tick and no Ollama needed. First-run setup lets you pick any AI provider, and every saved key acts
+  as a backup brain when another one hits its limit.
+- **Fits Groq's free plan**, so a key that passes Test also answers real chats.
+- **Office and sales work:** Excel, Word and PDF files, invoices and quotes, entry into company software, saved
+  jobs, Outlook email without screen clicking, and HubSpot/CRM import files. See [OFFICE-SALES.md](OFFICE-SALES.md).
+- **Zuvo.exe:** the program file is renamed from Jarvis.exe. Your settings and data are kept.
+- **Small fixes reach the screens too**, without a new installer.
+- **Proper Urdu** replies and voice in Urdu mode, plus HUD fixes and lighter drawing on low-end PCs.
+- **First macOS and Linux builds** (experimental, see below).
+
+---
+
 ## Install
 
-1. Download **`Zuvo-Setup-<version>.exe`** from the [latest release](https://github.com/muneeb12011/zuvo/releases/latest)
-   and run it. It updates itself after that.
-   The beta installer isn't code-signed yet, so Windows may show **"Windows protected your PC"**. Click
-   **More info**, then **Run anyway**.
-2. Accept the license and privacy page. The first start sets up a private Python (a few minutes, once).
-3. Pick a brain: paste a key for Gemini (free tier), Claude, OpenAI, Groq and others, or use Ollama locally.
-4. Say **"Hey Zuvo"**.
+Download the file for your computer from the [latest release](https://github.com/muneeb12011/zuvo/releases/latest):
 
-**Needs:** Windows 10/11 64-bit, about 3 GB of disk space, and internet the first time.
-Your data lives in `%APPDATA%\Jarvis` and survives updates. The [user guide](GUIDE.md) covers the first ten
-minutes.
+| Computer | File | Status |
+|---|---|---|
+| Windows 10/11 (64-bit) | `Zuvo-Setup-<version>.exe` | Main platform, used daily |
+| macOS, Apple Silicon (M1 and later) | `Zuvo-<version>-mac-arm64.dmg` | Experimental, not yet tested on a real Mac |
+| macOS, Intel | `Zuvo-<version>-mac-x64.dmg` | Experimental, not yet tested on a real Mac |
+| Linux (64-bit) | `Zuvo-<version>.AppImage` | Experimental, not yet tested on a real desktop |
+
+The beta builds aren't code-signed yet, so the first start needs one extra step:
+
+- **Windows:** run the `.exe`. If Windows shows **"Windows protected your PC"**, click **More info**, then
+  **Run anyway**. It updates itself after that.
+- **macOS:** open the `.dmg` and drag Zuvo to Applications. The first time, **right-click Zuvo and choose
+  Open**, then confirm. Allow microphone and accessibility access when asked.
+- **Linux:** make the file executable and run it: `chmod +x Zuvo-*.AppImage && ./Zuvo-*.AppImage`.
+
+Then:
+
+1. Accept the license and privacy page. The first start sets up a private Python (a few minutes, once).
+2. Pick a brain: paste a key for Gemini (free tier), Claude, OpenAI, Groq and others, or use Ollama locally.
+3. Say **"Hey Zuvo"**.
+
+**Needs:** about 3 GB of disk space and internet the first time. On Windows, your data lives in
+`%APPDATA%\Jarvis` and survives updates. The [user guide](GUIDE.md) covers the first ten minutes.
+[PLATFORM.md](PLATFORM.md) says exactly what has been tested on each system and what is switched off on
+macOS and Linux.
 
 <details>
 <summary><b>From source</b></summary>
@@ -269,12 +300,15 @@ The repo has three parts: `backend/` is the Python agent, `frontend/` is the Ele
 
 ## Honest limits
 
-- **Windows only.** It depends on Windows UI Automation and Windows APIs.
+- **Best on Windows.** Screen control depends on Windows UI Automation and Windows APIs. The macOS and Linux
+  builds are experimental: tools that can't work there are switched off and Zuvo says so. See
+  [PLATFORM.md](PLATFORM.md).
 - **Slower than you at long click-throughs.** Every step is look, decide, act, check. It wins on work you'd
   rather not do.
 - **Some actions can't be undone** (a sent email, a shell command), and Zuvo says which.
 - **Free AI tiers run out.** Add a second provider and failover covers it.
-- **Beta, and not code-signed yet.** Windows SmartScreen warns on install until a certificate is in place.
+- **Beta, and not code-signed yet.** Windows SmartScreen warns on install, and macOS needs right-click > Open
+  the first time, until certificates are in place.
 - **Sites change.** LinkedIn and Facebook work is read as text and checked in code, but a redesign can still
   break a step. Zuvo stops and says so instead of guessing.
 
